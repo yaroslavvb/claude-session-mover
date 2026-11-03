@@ -5740,6 +5740,84 @@ class ReviveDryRun(Base):
         self.assertEqual(self.row_of(SID_A)["row"], 4)
         self.assertEqual(self.row_of(SID_A, "--to", "personal")["row"], 6)
 
+    # --- a limit another account hit (Tue 3 Nov 2026) -----------------------
+    def moved_in(self, stopped_ago=1800, text="You've hit your weekly limit · resets 10am",
+                 window="seven_day"):
+        """A self-hosted session whose transcript ends on a limit still in force, written
+        `stopped_ago` seconds ago: the shape a move leaves when it copies a session off an
+        account at its limit (Sun 1 Nov 2026, yvb3 to yvb2)."""
+        lim = assistant(text, self.cwd, SID_A, error="usage_limit_reached",
+                        resets=time.time() + 3600, kind=window, uuid="a2", parent="a1")
+        lim["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                                         time.gmtime(time.time() - stopped_ago))
+        self.dead(lines=[self.go(), self.clean(), BRIDGE_LINE, lim])
+
+    def test_a_limit_another_account_hit_does_not_take_row_4(self):
+        """🛑 HIS NOTE, Mon 2 Nov 2026 10:55: a dry run on the moved copy refused with row 4
+        because the yvb3 limit line came along in the transcript. A fresh reading of the
+        account it lives in now, taken after the stop, with room in that window, says the
+        wall was another account's: it resumes, and the plan says why."""
+        self.moved_in()
+        m = self.w.meters(work=(5, 40, 60))
+        rec = self.rec(SID_A, CSM_METERS=str(m))
+        self.assertIs(rec["record"]["room"]["elsewhere"], True, rec["record"]["room"])
+        self.assertEqual((rec["decision"]["row"], rec["decision"]["action"]), (7, "resume"))
+        self.assertIn("not this account's", rec["decision"]["what"])
+
+    def test_without_a_reading_the_limit_still_takes_row_4(self):
+        """An unread meter is never room: no file, so it refuses exactly as before."""
+        self.moved_in()
+        rec = self.rec(SID_A)
+        self.assertIsNone(rec["record"]["room"]["elsewhere"])
+        self.assertEqual(rec["decision"]["row"], 4)
+
+    def test_a_reading_older_than_the_stop_cannot_lift_it(self):
+        """Read 2 h ago, the stop 30 min ago: that reading never saw the wall."""
+        self.moved_in(stopped_ago=1800)
+        m = self.w.meters(work=(5, 40, 7200))
+        rec = self.rec(SID_A, CSM_METERS=str(m))
+        self.assertIsNone(rec["record"]["room"]["elsewhere"])
+        self.assertIn("before the stop", rec["record"]["room"]["why"])
+        self.assertEqual(rec["decision"]["row"], 4)
+
+    def test_a_stale_reading_cannot_lift_it(self):
+        """After the stop but past METER_MAX_AGE (3 h): stale is unread."""
+        self.moved_in(stopped_ago=5 * 3600)
+        m = self.w.meters(work=(5, 40, 4 * 3600))
+        rec = self.rec(SID_A, CSM_METERS=str(m))
+        self.assertIsNone(rec["record"]["room"]["elsewhere"])
+        self.assertEqual(rec["decision"]["row"], 4)
+
+    def test_this_accounts_own_full_meter_keeps_row_4(self):
+        """The original, not the copy: its own week reads full, so the wall is its own."""
+        self.moved_in()
+        m = self.w.meters(work=(5, 100, 60))
+        rec = self.rec(SID_A, CSM_METERS=str(m))
+        self.assertIs(rec["record"]["room"]["elsewhere"], False)
+        self.assertEqual(rec["decision"]["row"], 4)
+
+    def test_the_window_read_is_the_one_it_stopped_on(self):
+        """A 5-hour stop is judged on the 5-hour meter: a quiet week does not lift it."""
+        self.moved_in(text="You've hit your session limit · resets 6:30pm", window="five_hour")
+        m = self.w.meters(work=(97, 10, 60))
+        rec = self.rec(SID_A, CSM_METERS=str(m))
+        self.assertIs(rec["record"]["room"]["elsewhere"], False)
+        self.assertEqual(rec["decision"]["row"], 4)
+        m = self.w.meters(work=(10, 97, 60))
+        rec = self.rec(SID_A, CSM_METERS=str(m))
+        self.assertIs(rec["record"]["room"]["elsewhere"], True)
+        self.assertEqual(rec["decision"]["row"], 7)
+
+    def test_the_sweep_still_waits_for_the_stops_own_reset(self):
+        """`stalled_due` does not read the meter: an automatic wake stays conservative."""
+        self.moved_in()
+        m = self.w.meters(work=(5, 40, 60))
+        rec = self.rec(SID_A, CSM_METERS=str(m))
+        due = load_tool().stalled_due(rec["record"], {}, time.time())
+        sys.modules.pop("csm_mod", None)
+        self.assertFalse(due.get("due"), due)
+        self.assertIn("limit resets", due.get("why", ""))
+
     def test_row_7_a_self_hosted_session_resumes_in_place(self):
         self.dead(lines=[self.go(), self.clean(), BRIDGE_LINE])
         dec = self.row_of(SID_A)
@@ -6040,8 +6118,8 @@ class ReviveDryRun(Base):
         got = self.rec(SID_A)
         self.assertIs(got["dry_run"], True)
         self.assertEqual(sorted(got["record"]), [
-            "account", "at", "kind", "lost_work", "machine", "owner", "server", "session",
-            "spec", "state", "stop", "version"])
+            "account", "at", "kind", "lost_work", "machine", "owner", "room", "server",
+            "session", "spec", "state", "stop", "version"])
         self.assertEqual(got["decision"]["row"], 8)
         self.assertIn("claude-session-mover —", got["note"])
         self.assertEqual(got["record"]["session"]["local_id"], SID_A)
@@ -7549,6 +7627,23 @@ class Stalled(ReviveRun):
         self.assertFalse(r["due"], r["why"])
         self.assertIn("its session limit resets", r["why"])
         self.assertIn("a wake waits 120s past that", r["why"])
+        self.assertNothingStarted(run)
+
+    def test_the_older_copy_of_a_moved_session_is_not_due(self):
+        """🆕 (Tue 3 Nov 2026) A move between unshared homes leaves the source behind. Once its
+        limit reset the sweep called it DUE, and a wake would run the conversation twice:
+        d411566e on yvb3, moved to yvb2 and finished there, read DUE for 44 h."""
+        src = self.parked(time.time() - 3600)          # the source, on work: past its reset
+        old = time.time() - 7200
+        os.utime(src, (old, old))
+        self.dead(home=self.personal)                   # the moved copy, on personal: newer
+        got, run = self.doc()
+        hits = {x["account"]: x for x in got["rows"] if x["local_id"] == SID_A}
+        # the copy is a clean finish, which the prefilter drops: it is read, not listed
+        self.assertIn("work", hits, got["rows"])
+        self.assertFalse(hits["work"]["due"], hits["work"]["why"])
+        self.assertIn("a newer copy of this session is on", hits["work"]["why"])
+        self.assertEqual(got["due"], 0)
         self.assertNothingStarted(run)
 
     def test_a_usage_limit_past_its_reset_and_the_margin_is_due(self):

@@ -133,7 +133,7 @@ try:                                      # POSIX only; the tool is macOS/Linux 
 except ImportError:                       # pragma: no cover
     pwd = None
 
-__version__ = "0.6.4"
+__version__ = "0.6.5"
 PROG = "claude-session-mover"
 
 HOME = Path(os.path.expanduser("~"))
@@ -7488,6 +7488,67 @@ def revive_owner(local_id: str) -> dict:
     return out
 
 
+def revive_room(s: Session, stop: dict, ms: dict = None, now: float = 0.0) -> dict:
+    """🆕 IS THE LIMIT IT STOPPED ON THIS ACCOUNT'S? (added Tue 3 Nov 2026, week 45)
+
+    A move copies the transcript whole, so a session moved off an account at its limit carries
+    that account's limit line into its new home, and `revive_stop` reads it there as a limit
+    still in force. On Sun 1 Nov 2026 a session moved from yvb3, at its weekly limit, to yvb2,
+    and a dry run of `csm revive` on the yvb2 copy refused with row 4 ("still inside the weekly
+    limit it stopped on") although yvb2 had room, so the mover relayed its instruction by hand.
+    His voice note, Mon 2 Nov 2026 10:55: the bug was found and "not fixed. I think it should be
+    fixed."
+
+    Returns `{"elsewhere": True|False|None, "why": str}`. `elsewhere` is True (the limit was hit
+    on another account) only on a FRESH reading of the account the session lives in now, taken
+    AFTER the limit line, whose meter for the stopped window is under the cutoff `--to auto`
+    uses. 🛑 Anything else is `None` and row 4 keeps refusing: no reading, a stale one, one
+    taken before the stop (it cannot have seen the wall), a limit line with no time, or a
+    window a meter does not carry (a model's own week, a spend cap, credits). An unread meter
+    is never room, the rule `meters()` states. `False` means the reading shows this account
+    at its limit: the wall is this account's own.
+
+    Offline: it reads the meter file and nothing else. The sweep (`stalled_due`) does not use
+    it, so an automatic wake still waits for the stop's own reset; only the run by hand believes
+    a fresh reading of the account it would run on.
+    """
+    out = {"elsewhere": None, "why": ""}
+    stop = stop or {}
+    if stop.get("stop") != "usage-limit" or not stop.get("in_force"):
+        return out
+    klass, window = stop.get("class") or "", stop.get("window") or ""
+    if klass == "session" and window in ("", "five_hour"):
+        key, cut, name = "five_hour", AUTO_FIVE_HOUR_MAX, "5-hour"
+    elif klass == "weekly" and window in ("", "seven_day"):
+        key, cut, name = "seven_day", AUTO_SEVEN_DAY_MAX, "weekly"
+    else:
+        out["why"] = ("a meter reading cannot clear a %s limit"
+                      % (" ".join(x for x in (klass, window) if x) or "usage"))
+        return out
+    m = meter_of(meters() if ms is None else ms, s.account)
+    if not m:
+        out["why"] = "%s's meter is unread here" % s.account.label
+        return out
+    if m["age_s"] > METER_MAX_AGE_S:
+        out["why"] = "%s's meter reading is stale" % s.account.label
+        return out
+    read_at = (now or time.time()) - m["age_s"]
+    at = float(stop.get("at") or 0.0)
+    if not at or read_at <= at:
+        out["why"] = ("%s's meter was read before the stop, so it cannot say whose wall it was"
+                      % s.account.label)
+        return out
+    if m[key] >= cut:
+        out.update(elsewhere=False, why="%s's %s meter reads %.0f%%: the limit is its own"
+                   % (s.account.label, name, m[key]))
+        return out
+    out.update(elsewhere=True,
+               why="%s's %s meter read %.0f%% %s ago, after the stop: the limit in its "
+                   "transcript was hit on another account, and a move copies the transcript whole"
+                   % (s.account.label, name, m[key], human_age(read_at)))
+    return out
+
+
 def diagnose(s: Session, accts: list, sp: Spec = None, probe: bool = True) -> dict:
     """ONE RECORD about one session: what it is, whether it runs, why it stopped, what it
     would cost to continue it, and who else is in charge of it.
@@ -7501,6 +7562,7 @@ def diagnose(s: Session, accts: list, sp: Spec = None, probe: bool = True) -> di
     """
     bare = (sp.bare if sp else "") or ""
     kind = revive_kind(s, bare)
+    stop = revive_stop(s.transcript)
     rec = {
         "at": time.time(), "machine": machine(), "version": __version__,
         "session": {
@@ -7516,7 +7578,8 @@ def diagnose(s: Session, accts: list, sp: Spec = None, probe: bool = True) -> di
         },
         "kind": kind,
         "state": revive_state(s, kind["bridge_id"]),
-        "stop": revive_stop(s.transcript),
+        "stop": stop,
+        "room": revive_room(s, stop),
         "lost_work": revive_lost_work(s),
         "account": revive_account(s, accts, probe=probe),
         "server": server_in_folder(s.cwd),
@@ -8346,6 +8409,10 @@ def revive_decide(rec: dict, args, tgt: Account = None) -> dict:
     """
     st = (rec.get("state") or {}).get("state") or "dead"
     stop = rec.get("stop") or {}
+    # 🆕 A LIMIT ANOTHER ACCOUNT HIT IS NOT IN FORCE HERE (Tue 3 Nov 2026, week 45): see
+    # `revive_room`. Only its `True` lifts row 4; `None` (unread) and `False` keep it.
+    room = rec.get("room") or {}
+    limit_elsewhere = room.get("elsewhere") is True
     kind = (rec.get("kind") or {}).get("kind") or "terminal"
     sess = rec.get("session") or {}
     own = rec.get("owner") or {}
@@ -8396,6 +8463,10 @@ def revive_decide(rec: dict, args, tgt: Account = None) -> dict:
         # and not only inside the sentence a person reads.
         out["dropped"] = dropped(row)
         out["what"] = what + out["dropped"]
+        # Why a limit still in force in the transcript did not take row 4, in the sentence
+        # a person reads (Tue 3 Nov 2026): otherwise the plan contradicts the stop it prints.
+        if limit_elsewhere and stop.get("stop") == "usage-limit" and stop.get("in_force"):
+            out["what"] += "; the limit it stopped on is not this account's (%s)" % room["why"]
         return out
 
     # 🛑 THE OWNER REFUSAL, NARROWED TO WHAT IT WAS FOR (Thu 29 Oct 2026). What it guards is
@@ -8425,7 +8496,7 @@ def revive_decide(rec: dict, args, tgt: Account = None) -> dict:
     if st == "live-busy":
         return take(3, "nothing to do: it is working right now",
                     "a message sent now would join the turn it is in the middle of")
-    if stop.get("stop") == "usage-limit" and stop.get("in_force") and not to:
+    if stop.get("stop") == "usage-limit" and stop.get("in_force") and not to and not limit_elsewhere:
         waiting = stop.get("clears_with_time")
         cures = []
         if waiting is False:
@@ -9764,8 +9835,13 @@ def stalled_due(rec: dict, handled: dict, now: float = 0.0) -> dict:
               % (stop.get("stop") or "unknown"))
 
 
-def stalled_scan(accts: list, since_h: float, unread: list, read: list):
+def stalled_scan(accts: list, since_h: float, unread: list, read: list, copies: dict = None):
     """`(sessions, prefilters, scanned)` — every transcript in the window, prefiltered.
+
+    `copies`, when given, is filled with `{session id: [(account, last write), ...]}` for EVERY
+    transcript in the window, candidates or not (Tue 3 Nov 2026): the newer copy of a moved
+    session is often a clean finish the prefilter drops, and it is what says the older one is
+    not the live conversation.
 
     🛑 THE PREFILTER IS THE WHOLE COST CONTROL. A `diagnose` is a 1 MiB parse plus a
     machine-wide `ps`; this is one seek and one small parse, and on the homes this was written
@@ -9799,6 +9875,8 @@ def stalled_scan(accts: list, since_h: float, unread: list, read: list):
             if m < cut:
                 continue
             scanned += 1
+            if copies is not None:
+                copies.setdefault(sid, []).append((a, m))
             pre = stalled_prefilter(p)
             if pre["unread"]:
                 # `a.label`, not `a.handle`: an installation with no accounts file has no
@@ -9838,10 +9916,20 @@ def stalled_report(accts: list, since_h: float = 0.0, probe: bool = True) -> dic
 def _stalled_report(accts: list, since_h: float, probe: bool) -> dict:
     since_h = float(since_h) if since_h else STALLED_SINCE_H
     unread, read = [], []
-    found, pres, scanned = stalled_scan(accts, since_h, unread, read)
+    copies: dict = {}
+    found, pres, scanned = stalled_scan(accts, since_h, unread, read, copies)
     seen = revive_log_records()
     if seen["unread"]:
         unread.append({"name": "the revive log", "reason": seen["unread"]})
+    # 🆕 THE OLDER COPY OF A MOVED SESSION IS NEVER DUE (added Tue 3 Nov 2026, week 45). A move
+    # between unshared homes copies the transcript and leaves the source where it stopped, so
+    # one id lives in two homes. Once the source's limit reset, this sweep called it DUE, and a
+    # wake would have relayed "continue" into the process still holding it there and run the
+    # conversation a second time: d411566e, moved from yvb3 to yvb2 Sun 1 Nov 2026 and finished
+    # on yvb2 at 10:02, read DUE on yvb3 for 44 h (the 2 Nov answered-requests page: "Leave it").
+    # The newest copy by its own last write is the live conversation; every older one is not
+    # due. `csm revive <id>` by hand on an older copy still does what it says. Two homes that
+    # share one `projects/` see one file with one mtime, so "newer" can never match there.
     rows = []
     for s in found:
         try:
@@ -9861,6 +9949,14 @@ def _stalled_report(accts: list, since_h: float, probe: bool) -> dict:
         sess, stop = rec["session"], rec["stop"]
         handled = revive_handled(s.local_id, stop, seen["records"], sess.get("bytes"))
         due = stalled_due(rec, handled)
+        newer = [(a, m) for a, m in copies.get(s.local_id, ())
+                 if a.name != s.account.name and m > (s.mtime or 0)]
+        if due["due"] and newer:
+            a, m = max(newer, key=lambda x: x[1])
+            due = {"due": False,
+                   "why": "a newer copy of this session is on %s (written %s ago): a move left "
+                          "this one behind, and waking it would run the conversation twice"
+                          % (a.handle or a.label, human_age(m))}
         if due["due"] and dec["action"] == "refuse":
             # 🛑 THE SWEEP AND THE RUN MAY NEVER DISAGREE. These rules are read off the same
             # record, but they are two pieces of code, and a row called due that `csm revive`
@@ -11358,7 +11454,8 @@ def main(argv: list) -> int:
                                "working and nothing is running it now. A session that is "
                                "busy, archived, empty, owned by a bot, owned by a scheduled "
                                "pass and not live, a one-shot `claude -p` run, one whose "
-                               "state could not be measured, or one already revived for this "
+                               "state could not be measured, the older copy of a session a "
+                               "move copied to another home, or one already revived for this "
                                "same stop is never due, and the row says which.")
     pt.add_argument("--since", type=float, metavar="HOURS",
                     help="how far back to look, by a transcript's own last write (default "

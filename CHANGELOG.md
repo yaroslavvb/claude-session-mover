@@ -11,6 +11,24 @@ the tool depends on.
 
 ## [Unreleased]
 
+## [0.6.5] — 2026-11-03
+
+- **A limit another account hit no longer blocks `csm revive`.** A move copies the transcript whole, so a session
+  moved off an account at its limit carried that limit line to its new home, and `revive_stop` read it there as a
+  limit still in force: on Sun 1 Nov 2026 a dry run of `csm revive` on a session just moved from an account at its
+  weekly limit to one with room refused with row 4, "still inside the weekly limit it stopped on". `diagnose` now
+  carries `room` (`revive_room`): row 4 is lifted only by a FRESH meter reading of the account the session lives in
+  now, taken AFTER the limit line, with the stopped window (5-hour for a session limit, the week for a weekly one)
+  under the cutoff `--to auto` uses, and the plan says why. No reading, a stale one, one taken before the stop, a
+  limit line with no time, or a window a meter does not carry all keep the refusal: an unread meter is never room.
+  The sweep does not use it, so an automatic wake still waits for the stop's own reset.
+- **The older copy of a moved session is never due.** A move between unshared homes leaves the source where it
+  stopped, so once the source's limit reset `csm stalled` called it DUE, and a wake would have relayed "continue"
+  into the process still holding it and run the conversation twice (the same session read DUE on its old account
+  for 44 h). The sweep now reads every transcript in its window for other copies of each id, candidates or not, and
+  an older copy is not due while a newer one exists in another home; `csm revive <id>` by hand still does what it
+  says. `stalled --help` and the README name the case (eight, no longer seven).
+- Eight new tests (773 in all, OK on Linux, Python 3.12).
 - `csm stalled --help` names every case that is never due: its epilog had left out the one-shot
   `claude -p` run (0.6.4) and the session whose state could not be measured (0.6.1). The README's list
   already had all seven.

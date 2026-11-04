@@ -790,7 +790,7 @@ row 7 cannot be followed by a run that takes row 10.
 | 1 | a bot owns it, or a scheduled pass owns it and it is not live-idle | refuse, naming that owner's own command. ⚠️ An `CSM_RC_JOBS_DIR`-owned session that is **live and idle** falls through to row 5: a wake relays a message into the process already running and starts no second copy of the pass, which is the whole thing this refusal guards. A bot is refused whatever its state |
 | 2 | `stop == empty` | refuse: nothing to continue |
 | 3 | `live-busy` | nothing to do |
-| 4 | a usage limit still in force, no `--to` | refuse, with the reset and the cures |
+| 4 | a usage limit still in force, and no `--to` — or a `--to` with the session `live-idle`, which row 5 would drop | refuse, with the reset and the cures; a running session's cure is `move --stop-source`, then a revive of the copy (#1) |
 | 5 | `live-idle` | wake it — relay the note, start nothing |
 | 6 | `--to ACCOUNT\|auto` | `do_move` unchanged, then relay the note into the copy |
 | 7 | dead, `self-hosted`, no `--new-link` | resume in place on the same link (archived refuses without `--unarchive`) |

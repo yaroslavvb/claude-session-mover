@@ -279,8 +279,8 @@ quota):
 | 1 | another program owns the session (a bot, or a scheduled pass) | refuses, naming that owner's own revive command |
 | 2 | the transcript holds no conversation | refuses: there is nothing to continue |
 | 3 | it is live and busy | nothing to do — it is working right now |
-| 4 | the limit it stopped on is still in force, and no `--to` | refuses, with the reset time and the cures: wait, or `--to auto` now |
-| 5 | it is live and idle | wakes it: the note is relayed in, nothing is started. A `--to`, a `--new-link` or a `--permission-mode` is **not** carried out — it is still running, so stop it first, and this row starts no process to put in a mode |
+| 4 | the limit it stopped on is still in force, and no `--to` — or a `--to` on a session that is still running, which a revive cannot move | refuses, with the reset time and the cures: wait, or `--to auto` now. For a running session the cure is `csm move <id> --from-account <home> --to <account> --stop-source`, then `csm revive` the new link — run those two |
+| 5 | it is live and idle | wakes it: the note is relayed in, nothing is started. A `--to`, a `--new-link` or a `--permission-mode` is **not** carried out — it is still running, so stop it first, and this row starts no process to put in a mode. The note says it is still on its own account |
 | 6 | `--to ACCOUNT` or `--to auto` | moves it (an ordinary move, with its cost), then relays the note into the copy |
 | 7 | dead, a self-hosted Remote Control session, no `--new-link` | resumes it in place, on the **same** link. Archived needs `--unarchive` |
 | 8 | dead, a terminal session, no `--new-link` | resumes it in place — it gets a **new** link, which is new exposure, not a restoration |

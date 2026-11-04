@@ -5471,6 +5471,28 @@ class ReviveNoteText(InProc):
         self.assertIn("You are still me@work.example on `here`", same)
         self.assertNotIn("are stale", same)
 
+    def test_only_a_move_changes_the_account_whatever_target_was_named(self):
+        """🛑 ISSUE #1 (Tue 3 Nov 2026, week 45): `revive_plan` passes the `--to` target
+        whatever row was taken, and row 5 — a wake — drops the `--to`. The note it would have
+        relayed told a session still running in its own home "You now run as <the target> …
+        references above to <its own address> are stale": false in every word. Only `move`
+        changes the account; every other action keeps it, and the memory clause follows the
+        home the session is really in."""
+        store = self.root / "target-memory"
+        store.mkdir()
+        tgt = self.account("personal2", email="you@home.example",
+                           settings={"env": {self.mod.MEMORY_DIR_ENV: str(store)}})
+        for action in ("wake", "resume", "resume-new-link", "fork"):
+            n = self.note(action, tgt=tgt, new_id=SID_B)
+            self.assertIn("You are still me@work.example on `here`", n, action)
+            self.assertNotIn("You now run as", n, action)
+            self.assertNotIn("you@home.example", n, action)
+            self.assertNotIn("are stale", n, action)
+            self.assertNotIn(str(store), n, action)
+        n = self.note("move", tgt=tgt)
+        self.assertIn("You now run as you@home.example", n)
+        self.assertIn("Auto memory for this project is read from %s" % store, n)
+
     def test_a_restart_after_the_stop_is_said_and_one_before_it_is_not(self):
         """The difference between "pick up where you left off" and "work out what
         happened": a session whose stop is older than the boot was killed by the restart."""
@@ -5739,6 +5761,61 @@ class ReviveDryRun(Base):
         self.dead(lines=[self.go(), self.clean(), self.limit(time.time() + 3600)])
         self.assertEqual(self.row_of(SID_A)["row"], 4)
         self.assertEqual(self.row_of(SID_A, "--to", "personal")["row"], 6)
+
+    # --- a `--to` typed at a session that is still running (issue #1, Tue 3 Nov 2026) ----
+    def test_a_to_does_not_lift_row_4_for_a_session_it_cannot_move(self):
+        """🛑 ISSUE #1: a `--to` lifted row 4 for a session that was up and idle, row 5 then
+        WOKE it on the account whose limit was still in force and dropped the `--to`, and
+        row 4's own cure (`--to auto`) led straight there. A running session parked on its
+        own limit stays on row 4 whatever `--to` says, and the cure names the two commands
+        that do move it — by the whole id and its own home, because after one move the id
+        is in two homes and `move` refuses a prefix that matches both."""
+        self.live(status="idle",
+                  lines=[self.go(), self.clean(), self.limit(time.time() + 3600)])
+        dec = self.row_of(SID_A, "--to", "personal")
+        self.assertEqual((dec["row"], dec["action"], dec["exit"]), (4, "refuse", 2))
+        self.assertFalse(dec["note"], "a refusal tells the session nothing")
+        self.assertIn("NOT move it to personal", dec["dropped"])
+        self.assertIn("live writer", dec["dropped"])
+        self.assertIn("waking it now spends its next turn hitting the same wall", dec["risk"])
+        cure = " | ".join(dec["cures"])
+        self.assertIn("csm move %s --from-account work --to personal --stop-source" % SID_A,
+                      cure)
+        self.assertIn("then `csm revive` the link that move prints", cure)
+        self.assertIn("wait until", cure)
+        self.assertNotIn("--to auto", cure, "the cure that led here is not offered again")
+        # and the dry run's one refusal line carries it
+        out = self.ok(self.revive(SID_A, "--to", "personal"))
+        self.assertIn("decide       row 4", out)
+        self.assertIn("--from-account work --to personal --stop-source", out)
+        self.assertNotIn("the revive note", out)
+        # a dead session with the same `--to` is still moved: row 6 is the cure there
+        self.dead(sid=SID_B, lines=[self.go(SID_B), self.clean(SID_B),
+                                    self.limit(time.time() + 3600, sid=SID_B)])
+        self.assertEqual(self.row_of(SID_B, "--to", "personal")["row"], 6)
+
+    def test_a_to_the_target_refuses_is_named_instead_of_a_move_that_would_fail(self):
+        """The cure is `move`'s own refusal when `check_target` refused the target: a
+        `--to` naming the account the session is already in is the easiest one to type."""
+        self.live(status="idle",
+                  lines=[self.go(), self.clean(), self.limit(time.time() + 3600)])
+        dec = self.row_of(SID_A, "--to", "work")
+        self.assertEqual(dec["row"], 4)
+        cure = " | ".join(dec["cures"])
+        self.assertIn("`--to work` is no cure here either: that session is already in work",
+                      cure)
+        self.assertNotIn("csm move", cure)
+
+    def test_a_wake_that_drops_a_to_tells_the_session_where_it_still_is(self):
+        """🛑 ISSUE #1, the note half: row 5 drops the `--to`, so the note it relays must not
+        say the move happened. Line 2 says NOT; the note now agrees with it."""
+        self.live(status="idle")
+        rec = self.rec(SID_A, "--to", "personal")
+        self.assertEqual(rec["decision"]["row"], 5)
+        self.assertIn("NOT move it to personal", rec["decision"]["what"])
+        self.assertIn("You are still me@work.example", rec["note"])
+        self.assertNotIn("You now run as", rec["note"])
+        self.assertNotIn("me@home.example", rec["note"])
 
     # --- a limit another account hit (Tue 3 Nov 2026) -----------------------
     def moved_in(self, stopped_ago=1800, text="You've hit your weekly limit · resets 10am",
@@ -6961,6 +7038,12 @@ class ReviveMove(ReviveRun):
         self.assertIn("NOT move it to personal", out)
         self.assertFalse((self.personal / "projects").exists() and
                          list((self.personal / "projects").glob("*/*.jsonl")))
+        # 🛑 ISSUE #1: and the note it RELAYED says where the session still is. This test
+        # pinned the plan's clause and never read the note, which told the session "You now
+        # run as me@home.example".
+        note = self.w.relay_calls()[0]["note"]
+        self.assertIn("You are still me@work.example", note)
+        self.assertNotIn("You now run as", note)
 
 
 class ReviveKeepLink(ReviveRun):

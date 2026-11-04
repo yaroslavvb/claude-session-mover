@@ -11,6 +11,33 @@ the tool depends on.
 
 ## [Unreleased]
 
+## [0.6.6] — 2026-11-03
+
+Both halves of [#1](https://github.com/yaroslavvb/claude-session-mover/issues/1), found that afternoon in a dry
+run of `csm revive <link> --to yvb3` on a session that was still running, parked on its own account's weekly
+limit (100% of the week used). Write-up: <https://spacesheep.dev/@yaroslavvb/csm-revive-to-told-a-running-session-it-had-moved>.
+
+### Fixed
+
+- **A revive note no longer tells a session it moved when it did not.** `revive_plan` passed the `--to` target to
+  `revive_note` whatever row the decision took, and row 5 (a wake) outranks row 6 and drops the `--to`. So the plan
+  said "NOT move it to yvb3" on its second line while the note it would relay said "You now run as <yvb3's
+  address> … references above to <its own address> are stale". Only `move` changes the account now. Every other
+  action writes the account and memory clauses from the home the session is really in.
+- **A `--to` no longer skips row 4 for a session that is still running.** Row 6 is the cure for a limit in force,
+  so any `--to` used to lift row 4. For a session that is up and idle, row 5 then woke it on the very account whose
+  limit was still in force: the wall row 4 exists to keep a session off. Row 4's own cure, "`--to auto` now", led
+  straight there. Row 4 now stands for such a session. Its cure names the two commands that do carry the `--to` out:
+  `csm move <id> --from-account <home> --to <account> --stop-source`, then `csm revive` the link that prints. A
+  target `check_target` refuses is named instead of a move that would fail. A dead session with `--to` still takes
+  row 6.
+
+### Tests
+
+- Four new tests and one extended (777 in all, OK on macOS, Python 3.13). The extended one,
+  `test_a_live_idle_session_is_woken_and_NOT_moved`, pinned the plan's clause and never read the note it relayed,
+  which is how the false sentence got through. All five fail on 0.6.5.
+
 ## [0.6.5] — 2026-11-03
 
 - **A limit another account hit no longer blocks `csm revive`.** A move copies the transcript whole, so a session

@@ -133,7 +133,7 @@ try:                                      # POSIX only; the tool is macOS/Linux 
 except ImportError:                       # pragma: no cover
     pwd = None
 
-__version__ = "0.6.5"
+__version__ = "0.6.6"
 PROG = "claude-session-mover"
 
 HOME = Path(os.path.expanduser("~"))
@@ -7686,8 +7686,17 @@ def revive_note(s: Session, rec: dict, action: str, tgt: Account = None, say: st
     has sent a message since the stop and that this installation continues stopped sessions
     automatically. A `--say` is still quoted verbatim beside it: the text came from somebody,
     the run did not.
+
+    🛑 ONLY A MOVE CHANGES THE ACCOUNT (Tue 3 Nov 2026, week 45, issue #1). `tgt` is the
+    `--to` target, and `revive_plan` passes it whatever row the decision took — while row 5, a
+    wake, outranks row 6 and drops the `--to`. So `csm revive <running session> --to yvb3`
+    printed "NOT move it to yvb3" on its second line and a note telling the session "You now
+    run as <yvb3's address> … references above to <its own address> are stale": false in
+    every word, in the one message the session reads. Every action but `move` leaves the
+    session in the home it is in, so for those the account and memory clauses are written from
+    that home, whatever target was named.
     """
-    tgt = tgt or s.account
+    tgt = tgt if (tgt is not None and action == "move") else s.account
     when = when or _local_clock()
     stop = rec.get("stop") or {}
     lost = rec.get("lost_work") or {}
@@ -8399,13 +8408,15 @@ REVIVE_ROWS_NEW_LINK = (10, 11)
 LIVE_WRITER = ": a move copies a transcript and this one has a live writer, so stop it first"
 
 
-def revive_decide(rec: dict, args, tgt: Account = None) -> dict:
+def revive_decide(rec: dict, args, tgt: Account = None, gate: str = "") -> dict:
     """WHICH ROW this session takes, what that row would do, and the one risk in doing it.
 
     Pure: it reads the diagnosis and the flags and touches nothing. Returns
     `{"row", "action", "exit", "what", "risk", "cures", "refusal", "note", "dropped"}`,
     where `what` and `risk` are the second and third lines of the three-line answer and
-    `dropped` is the flags this row does not carry out (already inside `what`).
+    `dropped` is the flags this row does not carry out (already inside `what`). `gate` is
+    `check_target`'s refusal of the `--to` target, when it refused one: row 4 names it as the
+    reason its own move cure is no cure, and `revive_plan` turns row 6 into that refusal.
     """
     st = (rec.get("state") or {}).get("state") or "dead"
     stop = rec.get("stop") or {}
@@ -8438,8 +8449,11 @@ def revive_decide(rec: dict, args, tgt: Account = None) -> dict:
         """
         bits = []
         if to and row != 6:
+            # Row 4 is a live row too when a `--to` reaches it: only a running session's `--to`
+            # leaves row 4 standing (issue #1), and the reason is the same live writer.
             bits.append("move it to %s%s" % (tgt.label if tgt else to, LIVE_WRITER
-                                             if row in (3, 5) else ""))
+                                             if row in (3, 5) or (row == 4 and st == "live-idle")
+                                             else ""))
         if (getattr(args, "say", "") or "").strip() and row not in REVIVE_ROWS_WITH_NOTE:
             bits.append("pass on what you said (nothing is being sent a note on this row)")
         if asked_mode and row not in REVIVE_ROWS_THAT_START:
@@ -8496,13 +8510,27 @@ def revive_decide(rec: dict, args, tgt: Account = None) -> dict:
     if st == "live-busy":
         return take(3, "nothing to do: it is working right now",
                     "a message sent now would join the turn it is in the middle of")
-    if stop.get("stop") == "usage-limit" and stop.get("in_force") and not to and not limit_elsewhere:
+    # 🛑 A `--to` LIFTS ROW 4 ONLY WHERE IT CAN BE CARRIED OUT (Tue 3 Nov 2026, week 45,
+    # issue #1). Row 6 is the cure for a limit in force — but row 5 outranks row 6 for a
+    # session that is up and idle, and drops the `--to`, because a move copies a transcript
+    # and this one has a live writer. So `csm revive <running session parked on its own limit>
+    # --to <account>` WOKE it on the very account whose limit was still in force (that day:
+    # the week read 100% used), which is the wall this row exists to keep a session off — and
+    # this row's own cure, "`--to auto` now", led straight there. For a running session the
+    # `--to` now changes only the cure: it names the two commands that do carry it out, the
+    # move with `--stop-source` (a revive stops nothing) and then a revive of the copy, whose
+    # limit `revive_room` then reads as another account's.
+    live_to = bool(to) and st == "live-idle"
+    if (stop.get("stop") == "usage-limit" and stop.get("in_force") and not limit_elsewhere
+            and (not to or live_to)):
         waiting = stop.get("clears_with_time")
         cures = []
         if waiting is False:
-            cures.append("waiting does NOT clear a %s limit: move it to an account with "
-                         "room (`--to auto`), or lift the cap itself"
-                         % (stop.get("class") or "spend/credit/model"))
+            cures.append("waiting does NOT clear a %s limit: %s"
+                         % (stop.get("class") or "spend/credit/model",
+                            "lift the cap itself" if live_to else
+                            "move it to an account with room (`--to auto`), or lift the cap "
+                            "itself"))
         elif waiting is None:
             # 🛑 AN UNREAD CLASS IS NOT A CLEARING ONE (corrected Thu 29 Oct 2026, week 44).
             # `clears_with_time` is `None`, not `False`, when the stop line's own words
@@ -8513,14 +8541,30 @@ def revive_decide(rec: dict, args, tgt: Account = None) -> dict:
             # `revive`; waiting is useless, says `stalled`. `revive_home_gate` exists so the
             # sweep and the run cannot disagree; this is the same duty one layer up.
             cures.append("its own words did not name a limit class csm knows, so waiting may "
-                         "not clear it at all: read the message in the session itself, or "
-                         "`--to auto` now, onto the account with the most room")
+                         "not clear it at all: read the message in the session itself%s"
+                         % ("" if live_to else ", or `--to auto` now, onto the account with "
+                            "the most room"))
         else:
             cures.append("wait until %s and run this again" % clock(stop["resets_at"]))
-            cures.append("or `--to auto` now, onto the account with the most room — which "
-                         "costs a re-read of the conversation across organizations")
+            if not live_to:
+                cures.append("or `--to auto` now, onto the account with the most room — which "
+                             "costs a re-read of the conversation across organizations")
+        if live_to and gate:
+            cures.append("`--to %s` is no cure here either: %s" % (to, gate))
+        elif live_to:
+            # 🛑 THE WHOLE ID AND ITS OWN HOME, as `move_args_for` names them: after an
+            # earlier move the same id sits in two homes, and a short prefix is then refused
+            # by `move` as matching both. The TARGET as `revive_plan` resolved it, never
+            # `auto` again — the plan has already announced its pick.
+            cures.append("or move it now: it is still running, so this `--to` cannot move it, "
+                         "and a revive stops nothing — `csm move %s --from-account %s --to %s "
+                         "--stop-source`, then `csm revive` the link that move prints"
+                         % (sess.get("local_id") or sess.get("short") or "<session>",
+                            sess.get("account") or "<its account>",
+                            tgt.name if tgt else to))
         return take(4, "nothing to do yet: the limit it stopped on is still in force",
-                    "starting it now spends its first turn hitting the same wall",
+                    ("waking it now spends its next turn" if st == "live-idle" else
+                     "starting it now spends its first turn") + " hitting the same wall",
                     "session %s is still inside the %s limit it stopped on: it resets %s"
                     % (sess.get("short"), stop.get("class") or stop.get("window")
                        or "usage", clock(stop.get("resets_at") or 0)), cures)
@@ -8947,7 +8991,7 @@ def revive_plan(s: Session, sp: Spec, args, accts: list) -> dict:
             check_target(s, tgt, accts)
         except Refusal as e:
             gate = str(e)
-    dec = revive_decide(rec, args, tgt)
+    dec = revive_decide(rec, args, tgt, gate=gate)
     if gate and dec["row"] == 6:
         # ⚠️ The dropped clause is carried onto the new sentence: a flag this row does not
         # carry out does not become carried out by the row turning into a refusal.

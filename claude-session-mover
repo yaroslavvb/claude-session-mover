@@ -134,7 +134,7 @@ try:                                      # POSIX only; the tool is macOS/Linux 
 except ImportError:                       # pragma: no cover
     pwd = None
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 PROG = "claude-session-mover"
 
 HOME = Path(os.path.expanduser("~"))
@@ -3641,8 +3641,43 @@ def short_cmd(cmd):
     return " ".join([os.path.basename(toks[0])] + toks[1:])[:160]
 
 
+def sessionpipe_next(sid, harness="claude-code"):
+    """sessionpipe's next event number for this session on THIS machine, or None when it keeps
+    none: the engine's `sessionpipe_floor` raises the copy's to above it (its 🛑 says why). The
+    `.seq` file first, as sessionpipe's own Outbox.nextSeq reads it; else one past the last seq
+    in the tail of the session's outbox file, which can be a gigabyte (1.1 GB on the Intel)."""
+    root = os.environ.get("SESSIONPIPE_STATE") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.join(H, ".local", "state"), "sessionpipe")
+    safe = lambda s: re.sub(r"[^A-Za-z0-9_.-]", "_", str(s))[:160]
+    box = os.path.join(root, "outbox", safe(harness))
+    try:
+        t = open(os.path.join(box, safe(sid) + ".seq")).read().strip()
+        if re.fullmatch(r"\d+", t):
+            return int(t)
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(box, safe(sid) + ".jsonl"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - TAIL))
+            tail = f.read()
+    except OSError:
+        return None
+    for ln in reversed(tail.splitlines()):
+        try:
+            seq = json.loads(ln).get("session", {}).get("seq")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+            return seq + 1
+    return None
+
+
 def detail(path, sid, bridge=""):
     out = {"sibling_bytes": 0, "sibling_files": 0, "app_tools": 0, "owners": [], "left": []}
+    nxt = sessionpipe_next(sid)
+    if nxt is not None:
+        out["sessionpipe_next"] = nxt
     side = path[:-6] if path.endswith(".jsonl") else path
     for root, _d, files in os.walk(side):
         for f in files:
@@ -4187,6 +4222,140 @@ def stage_pushed(s: Session, names: list) -> None:
     if not s.transcript.is_file():
         die("the push from %s did not produce %s" % (s.origin, tilde(s.transcript)))
     log("staged %s:%s -> %s (pushed into %s)" % (s.origin, s.origin_path, s.transcript, src))
+
+
+#: 🛑 A MOVED SESSION KEEPS ITS PLACE ON THE SESSION BOARD (0.7.1, Fri 13 Nov 2026). sessionpipe
+#: numbers each session's events per machine (`<state>/outbox/claude-code/<id>.seq`, the next
+#: number), and spacesheep, the board it reports to, drops every event numbered at or below the
+#: highest it has seen for that session (`takeFreshSeqs`), whichever machine sent it. So a session
+#: continued on another machine numbered from 0 again and went dark there: the session pushed from
+#: the Intel to aifoundry2 that morning sent 1,494 events the board dropped, because the Intel had
+#: sent 189,729, and the board went on calling it finished on the Intel. The origin's `detail` now
+#: reports its next number, and before the copy resumes its number here is raised to that plus this
+#: margin, which covers what the source still sends between that read and its stop.
+SESSIONPIPE_MARGIN = 10000
+#: How long `sessionpipe_floor` waits for a hook that holds the session's lock (sessionpipe's own
+#: jobs wait 6 s, `LOCK_WAIT_MS`). A move's copy has no hooks running yet, so it is never waited out.
+SESSIONPIPE_WAIT_S = float(os.environ.get("CSM_SESSIONPIPE_WAIT_S") or 30)
+
+
+def sessionpipe_root() -> Path:
+    """sessionpipe's state folder on THIS machine, by its own rule (`stateDir`)."""
+    if os.environ.get("SESSIONPIPE_STATE"):
+        return Path(os.path.abspath(os.environ["SESSIONPIPE_STATE"]))
+    return Path(os.environ.get("XDG_STATE_HOME") or str(HOME / ".local" / "state")) / "sessionpipe"
+
+
+def _sp_safe(s: str) -> str:
+    """sessionpipe's `safeId`: the name a session's files go by."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(s))[:160]
+
+
+def _sp_tail_next(outbox_file: Path) -> int:
+    """One past the last event number in the tail of a session's outbox file, 0 when there is none:
+    sessionpipe's own fallback when the `.seq` file is missing."""
+    try:
+        with open(str(outbox_file), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 512 * 1024))
+            tail = f.read()
+    except OSError:
+        return 0
+    for ln in reversed(tail.splitlines()):
+        try:
+            seq = json.loads(ln).get("session", {}).get("seq")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+            return seq + 1
+    return 0
+
+
+def sessionpipe_floor(sid: str, at_least: int, harness: str = "claude-code") -> dict:
+    """Raise sessionpipe's next event number for one session HERE to at least `at_least`.
+
+    Under sessionpipe's own per-session lock, taken the way its jobs take it (0.15.0, `takeLock`:
+    `locks/<harness>-<id>.lock` created exclusively, holding "<pid> <nonce>"), so a hook running now
+    cannot write its number back over this one; a lock held past SESSIONPIPE_WAIT_S is left alone,
+    never stolen. It never lowers the number. {"before", "after", "file"}, or {"skip": why} when
+    sessionpipe is not on this machine or the number could not be raised.
+    """
+    root = sessionpipe_root()
+    if not root.is_dir():
+        return {"skip": "sessionpipe is not on %s (no %s)" % (machine(), tilde(root))}
+    box = root / "outbox" / _sp_safe(harness)
+    seq = box / (_sp_safe(sid) + ".seq")
+    locks = root / "locks"
+    lock = locks / ("%s-%s.lock" % (_sp_safe(harness), _sp_safe(sid)))
+    mine = "%d %s" % (os.getpid(), uuidlib.uuid4().hex[:16])
+    try:
+        locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as e:
+        return {"skip": "cannot make %s: %s" % (tilde(locks), e)}
+    deadline = time.time() + SESSIONPIPE_WAIT_S
+    while True:
+        try:
+            fd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            if time.time() >= deadline:
+                return {"skip": "its sessionpipe lock (%s) stayed taken for %gs"
+                                % (tilde(lock), SESSIONPIPE_WAIT_S)}
+            time.sleep(0.05)
+            continue
+        except OSError as e:
+            return {"skip": "cannot take its sessionpipe lock: %s" % e}
+        with os.fdopen(fd, "w") as f:
+            f.write(mine)
+        break
+    try:
+        before = None
+        try:
+            t = seq.read_text().strip()
+            if re.fullmatch(r"\d+", t):
+                before = int(t)
+        except OSError:
+            pass
+        if before is None:
+            before = _sp_tail_next(box / (_sp_safe(sid) + ".jsonl"))
+        after = max(before, int(at_least))
+        if after != before:
+            box.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp = seq.with_name("%s.%d.tmp" % (seq.name, os.getpid()))
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(str(after))
+            os.replace(str(tmp), str(seq))
+        return {"before": before, "after": after, "file": str(seq)}
+    except OSError as e:
+        return {"skip": "could not write %s: %s" % (tilde(seq), e)}
+    finally:
+        try:
+            if lock.read_text() == mine:
+                lock.unlink()
+        except OSError:
+            pass
+
+
+def carry_sessionpipe(s: Session) -> str:
+    """After a cross-machine copy lands and before it resumes: raise this copy's sessionpipe number
+    above what the origin sent (SESSIONPIPE_MARGIN's 🛑). The line the move prints about it, or ""
+    when the origin keeps no sessionpipe record of the session (an origin's helper older than 0.7.1
+    says nothing either)."""
+    nxt = (s.detail or {}).get("sessionpipe_next")
+    if isinstance(nxt, bool) or not isinstance(nxt, int) or nxt <= 0:   # 0: the origin sent nothing
+        return ""
+    r = sessionpipe_floor(s.local_id, nxt + SESSIONPIPE_MARGIN)
+    if r.get("skip"):
+        log("sessionpipe NOT carried for %s: %s" % (s.local_id, r["skip"]))
+        return ("sessionpipe  NOT carried: %s. The session board may go on showing it on %s"
+                % (r["skip"], s.origin))
+    log("sessionpipe %s: next event %d here (was %d; %s had reached %d)"
+        % (s.local_id, r["after"], r["before"], s.origin, nxt - 1))
+    if r["after"] == r["before"]:
+        return ("sessionpipe  its events here already number from %d, above the %d %s sent"
+                % (r["after"], nxt - 1, s.origin))
+    return ("sessionpipe  its events here number from %d, above the %d %s sent, so the session "
+            "board keeps hearing it" % (r["after"], nxt - 1, s.origin))
 
 
 def load_push(d: str) -> dict:
@@ -6839,6 +7008,12 @@ def do_move(args, accts: list) -> int:
                  shlex.quote(claude_bin() or "claude"), s.local_id))
     plan.append("  - append the MOVE NOTE to the copy: one hidden line the resumed session "
                 "reads (text below)")
+    sp_next = s.detail.get("sessionpipe_next") if origin else None
+    if isinstance(sp_next, int) and not isinstance(sp_next, bool) and sp_next > 0:
+        plan.append(f"  - number the copy's sessionpipe events here from at least "
+                    f"{sp_next + SESSIONPIPE_MARGIN} ({origin} had sent up to {sp_next - 1}), "
+                    "so the session board\n    keeps hearing it: spacesheep drops a number it "
+                    "has already seen")
     if mode == "copy-only":
         plan.append(f"  - start NOTHING (--copy-only). To resume it: {resume}")
     else:
@@ -6888,6 +7063,11 @@ def do_move(args, accts: list) -> int:
         # it is the difference between a known gap and a silent one.
         print("\n  move note    NOT written: the copy has no main-chain line to attach it "
               "to, so the\n               resumed session is not told about the move")
+    # Before anything resumes it, so its first event here is already numbered past the origin's
+    # (SESSIONPIPE_MARGIN's 🛑). A --copy-only copy too: it is resumed later, by hand.
+    sp_line = carry_sessionpipe(s) if origin else ""
+    if sp_line:
+        print(f"\n  {sp_line}")
     # 🛑 The size of the copy, taken BEFORE the window starts: everything past this offset
     # was written by the moved session, which is the only honest way to report the mode it
     # actually came up in (the copy already holds every mode the source ever recorded).

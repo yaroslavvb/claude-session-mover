@@ -664,6 +664,14 @@ translation, the move note, the window and the wait for its link, all on M. Wher
 manifest shape. The move note tells the moved session that it was pushed and may have no way back. The far side's
 output streams to your terminal, and the push ends by printing how to stop the moved window there.
 
+**The session board keeps hearing a moved session** (0.7.1, push and pull alike). [sessionpipe](https://sessionpipe.org)
+numbers each session's events on each machine, and the board it reports to drops any number it has already seen for
+that session, whichever machine sent it. So a copy that started numbering from 0 again on the new machine went
+silent there. The origin's helper reports where its numbering got to. Before the copy resumes, the target raises its
+own counter to that plus 10,000, under sessionpipe's own per-session lock. The margin covers whatever the source still
+sends before it stops. The move prints a `sessionpipe` line saying what it did, or why it could not (no sessionpipe
+on the target, or its lock stayed taken).
+
 **A session something else owns is refused.** Where `CSM_BOTS_DIR` names a supervisor that keeps one persistent
 session (a bot, a chat bridge, a service), a plain `move` of that session would start a second copy nothing is
 talking to while the supervisor kept answering on the old account. The refusal names the owner, and `--copy-only`

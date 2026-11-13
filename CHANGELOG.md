@@ -11,7 +11,28 @@ the tool depends on.
 
 ## [Unreleased]
 
-## [0.7.0] — 2026-11-13
+## [0.7.1] — 2026-11-13
+
+Found the same day 0.7.0 pushed a long-running session from the Intel to aifoundry2. The session ran on aifoundry2,
+but the session board and the dashboard built on it still listed it as finished on the Intel, with no link to the
+copy. The person asked why the dashboard listed none of their running sessions and had no links for that account,
+then chose this fix over a change to the board.
+
+### Fixed
+
+- **A session moved to another machine no longer goes silent on the session board.** sessionpipe numbers each
+  session's events per machine, in `<state>/outbox/claude-code/<id>.seq`, the next number. spacesheep's board drops
+  every event numbered at or below the highest it has seen for that session, whichever machine sent it
+  (`takeFreshSeqs`). So the copy on aifoundry2 numbered from 0 again, after the Intel had sent 189,729. All 1,494
+  events it sent were dropped, and the board kept the Intel's `done` row. Now the origin's helper (`detail`) reports
+  its next number, `sessionpipe_next`. That comes from the `.seq` file, or one past the last number in the tail of
+  the session's outbox file, the fallback sessionpipe itself uses. Before the copy resumes, the target raises its own
+  number to that plus `SESSIONPIPE_MARGIN` (10,000). That covers what the source still sends between the read and
+  its stop. The target takes sessionpipe's own per-session lock to do it, `locks/<harness>-<id>.lock`, created
+  exclusively as its jobs create it. It never lowers a number and never steals a lock held past
+  `CSM_SESSIONPIPE_WAIT_S` (30 s). It runs for a pull and for the far half of a push, `--copy-only` included, and the
+  plan and the move each print a `sessionpipe` line. A target without sessionpipe is told so and gets no folder
+  made for it.
 
 Asked for while moving a long-running session from the Intel (a Mac) to the lab box aifoundry2, Fri 13 Nov 2026:
 *"use claude session mover to move <session> to mlc account on aifoundry2 … Move the session there and continue it

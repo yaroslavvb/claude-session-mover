@@ -2308,6 +2308,22 @@ class CrossMachine(Base):
                                 "personal", CSM_ACCOUNTS=str(tsv), CSM_MACHINE="here"),
                      "not a machine this tool knows", "desktop")
 
+    def test_a_pull_numbers_the_copys_sessionpipe_events_past_the_origins(self):
+        """0.7.1: the pull carries it the way the push does (PushToMachine's 🛑 on the board)."""
+        os.makedirs(self.gone)
+        theirs = self.remote / ".local" / "state" / "sessionpipe" / "outbox" / "claude-code"
+        theirs.mkdir(parents=True)
+        # no `.seq` over there: the number comes from the tail of the session's outbox file
+        (theirs / (DESK_SID + ".jsonl")).write_text(
+            '{"session": {"seq": 4998}}\n{"session": {"seq": 4999}}\n')
+        here = self.w.home / ".local" / "state" / "sessionpipe"
+        here.mkdir(parents=True)
+        out = self.ok(self.csm("move", "90c2bd", "--from-machine", "desktop", "--to",
+                               "personal", "--copy-only"))
+        seq = here / "outbox" / "claude-code" / (DESK_SID + ".seq")
+        self.assertEqual(seq.read_text(), "15000")
+        self.assertIn("above the 4999 desktop sent", out)
+
     def test_stop_source_is_refused_across_machines(self):
         os.makedirs(self.gone)
         out = self.ok(self.csm("move", "90c2bd", "--from-machine", "desktop", "--to",
@@ -2675,6 +2691,84 @@ class PushToMachine(Base):
                                "--cwd", str(self.w.home / "claude"), "--dry-run"))
         self.assertIn("this copy runs in %s here" % (self.remote / "claude"), out)
 
+    # --- 0.7.1: the session board keeps hearing a pushed session ---------------------------
+    # 🛑 spacesheep drops every sessionpipe event numbered at or below the highest it has seen
+    # for a session, whichever machine sent it, and each machine numbers a session's events
+    # from its own counter. The session pushed from the Intel to aifoundry2 on Fri 13 Nov 2026
+    # numbered from 0 there, after the Intel's 189,729: 1,494 events dropped, and the board
+    # went on calling it finished on the Intel.
+
+    def sp(self, home):
+        return home / ".local" / "state" / "sessionpipe"
+
+    def origin_seq(self, n):
+        box = self.sp(self.w.home) / "outbox" / "claude-code"
+        box.mkdir(parents=True)
+        (box / (SID_A + ".seq")).write_text(str(n))
+        return box / (SID_A + ".seq")
+
+    def far_seq(self):
+        return self.sp(self.remote) / "outbox" / "claude-code" / (SID_A + ".seq")
+
+    def test_a_push_numbers_the_copys_sessionpipe_events_past_the_origins(self):
+        mine = self.origin_seq(189730)
+        self.sp(self.remote).mkdir(parents=True)
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--copy-only"))
+        self.assertEqual(self.far_seq().read_text(), "199730", "the origin's next, plus the margin")
+        self.assertIn("its events here number from 199730, above the 189729 here sent", out)
+        self.assertEqual(list((self.sp(self.remote) / "locks").iterdir()), [],
+                         "sessionpipe's lock is given back")
+        self.assertEqual(mine.read_text(), "189730", "the origin's own counter is never touched")
+
+    def test_a_push_dry_run_plans_it_and_writes_nothing(self):
+        self.origin_seq(500)
+        self.sp(self.remote).mkdir(parents=True)
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--dry-run"))
+        self.assertIn("number the copy's sessionpipe events here from at least 10500 "
+                      "(here had sent up to 499)", out)
+        self.assertFalse(self.far_seq().exists(), "a dry run writes nothing")
+
+    def test_a_far_side_already_past_it_keeps_its_own_number(self):
+        self.origin_seq(500)
+        box = self.far_seq().parent
+        box.mkdir(parents=True)
+        self.far_seq().write_text("250000")
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--copy-only"))
+        self.assertEqual(self.far_seq().read_text(), "250000", "never lowered")
+        self.assertIn("already number from 250000", out)
+
+    def test_a_far_side_without_sessionpipe_is_told_and_nothing_is_made(self):
+        self.origin_seq(500)
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--copy-only"))
+        self.assertIn("sessionpipe  NOT carried: sessionpipe is not on", out)
+        self.assertFalse(self.sp(self.remote).exists(), "no sessionpipe folder is made for it")
+        self.assertEqual(len(self.filed()), 1, "and the move itself still happens")
+
+    def test_a_held_lock_is_waited_for_then_left_alone(self):
+        self.origin_seq(500)
+        locks = self.sp(self.remote) / "locks"
+        locks.mkdir(parents=True)
+        held = locks / ("claude-code-%s.lock" % SID_A)
+        held.write_text("%d somebodys-nonce" % os.getpid())   # a live pid: a hook mid-job
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--copy-only",
+                               CSM_SESSIONPIPE_WAIT_S="0.3"))
+        self.assertIn("lock", out)
+        self.assertIn("stayed taken for 0.3s", out)
+        self.assertEqual(held.read_text(), "%d somebodys-nonce" % os.getpid(), "never stolen")
+        self.assertFalse(self.far_seq().exists())
+
+    def test_an_origin_with_no_sessionpipe_record_says_nothing_about_it(self):
+        self.sp(self.remote).mkdir(parents=True)
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--copy-only"))
+        self.assertNotIn("sessionpipe", out)
+        self.assertFalse(self.far_seq().exists())
+
 
 class RemoteHelper(unittest.TestCase):
     """The helper's `detail` and `mirror` modes, run the way ssh runs them (`python3 -I -`)."""
@@ -2709,6 +2803,7 @@ class RemoteHelper(unittest.TestCase):
         env = dict(os.environ)
         if kw.get("home"):
             env["HOME"] = str(kw["home"])
+        env.update(kw.get("env") or {})
         r = subprocess.run([PY] + list(kw.get("flags", ("-I", "-"))) + [str(a) for a in args],
                            input=self.mod.REMOTE_HELPER, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, universal_newlines=True, timeout=120,
@@ -2743,6 +2838,24 @@ class RemoteHelper(unittest.TestCase):
         got = self.helper("detail", str(self.dir / "x.jsonl"), "no-such-id",
                           cwd=str(self.dir))
         self.assertEqual(got["owners"], [])
+
+    def test_detail_reports_sessionpipes_next_number_for_the_session(self):
+        """0.7.1 (PushToMachine's 🛑 on the board): the origin says where its numbering got to."""
+        st = self.dir / "sp"
+        box = st / "outbox" / "claude-code"
+        box.mkdir(parents=True)
+        sid = "5c5c5c5c-0000-4000-8000-000000000000"
+        t = self.dir / (sid + ".jsonl")
+        t.write_text('{"type":"user"}\n')
+        env = {"SESSIONPIPE_STATE": str(st)}
+        (box / (sid + ".seq")).write_text("189730\n")
+        self.assertEqual(self.helper("detail", str(t), sid, env=env)["sessionpipe_next"], 189730)
+        (box / (sid + ".seq")).unlink()
+        (box / (sid + ".jsonl")).write_text('{"session": {"seq": 7}}\n{"session": {"seq": 8}}\n{"sess')
+        self.assertEqual(self.helper("detail", str(t), sid, env=env)["sessionpipe_next"], 9,
+                         "no .seq: one past the last whole line's number, as sessionpipe reads it")
+        (box / (sid + ".jsonl")).unlink()
+        self.assertNotIn("sessionpipe_next", self.helper("detail", str(t), sid, env=env))
 
     def test_the_owner_is_matched_by_its_resume_flag_and_its_children_are_listed(self):
         sid = "4b4b4b4b-0000-4000-8000-000000000000"

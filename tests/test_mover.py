@@ -2534,6 +2534,148 @@ class CrossMachine(Base):
                          os.path.realpath(str(here)))
 
 
+class PushToMachine(Base):
+    """🛑 `move --to-machine M`, the PUSH, run where the session IS (0.7.0, Fri 13 Nov 2026).
+
+    For a target that cannot reach back: the lab box aifoundry2 could not even resolve the
+    Intel's name, so `--from-machine` run over there had nothing to pull from.
+    `CSM_REMOTE_LOCAL=1` makes "the other machine" this process with `HOME` pointed at
+    `<tmp>/remote`, so the real tar pipes run, the real launcher is written there, and the
+    real engine it sent runs `move --from-staged` with the far home as its home. The
+    session's folder exists only HERE — the shape of the Intel's `~/git/spacesheep`, a
+    workspace that is not a repository, so no mirror can make it — and the far side
+    resumes in a folder picked with `--cwd`.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.remote = self.w.root / "remote"
+        self.lab = self.remote / ".claude-lab"
+        (self.lab / "projects").mkdir(parents=True)
+        (self.lab / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "me@lab.example",
+                              "organizationUuid": "org-lab"}}))
+        self.there = self.remote / "claude"
+        self.there.mkdir()
+        self.here_only = str(self.w.root / "only-here" / "workspace")
+        os.makedirs(self.here_only)
+        self.w.session(self.work, SID_A, cwd=self.here_only, sibling=True, lines=[
+            user("keep the card runs going", self.here_only, SID_A, perm="bypassPermissions",
+                 uuid="u-push-1"),
+            assistant("on it", self.here_only, SID_A, uuid="a-push-1", parent="u-push-1")])
+        self.src = self.work / "projects" / slug_of(self.here_only) / (SID_A + ".jsonl")
+        self.renv = {"CSM_REMOTE_LOCAL": "1", "CSM_REMOTE_HOME": str(self.remote),
+                     "CSM_IMPORTS": str(self.w.root / "imports"), "CSM_MACHINE": "here"}
+
+    def csm(self, *args, **env):
+        e = dict(self.renv)
+        e.update({k: str(v) for k, v in env.items()})
+        return self.w.run(*args, **e)
+
+    def pushes(self):
+        root = self.remote / ".local" / "state" / "claude-session-mover" / "push"
+        return sorted(root.iterdir()) if root.is_dir() else []
+
+    def filed(self):
+        return list((self.lab / "projects").rglob(SID_A + ".jsonl"))
+
+    def test_a_dry_run_sends_only_the_manifest_and_the_far_side_plans_it(self):
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--dry-run"))
+        self.assertIn("PUSH  ", out)
+        self.assertIn("csm: on lab, running the engine sent from here", out)
+        self.assertIn("PUSHED from here", out)
+        self.assertIn("picked with --cwd", out)
+        self.assertIn("push dry run", out)
+        [d] = self.pushes()
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["csm", "engine", "manifest.json"])
+        self.assertEqual(self.filed(), [], "a dry run files nothing over there")
+        self.assertEqual(self.w.claude_calls(wait=0.2), [], "and starts nothing")
+
+    def test_a_copy_only_push_files_the_transcript_and_its_folder_with_a_true_note(self):
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--copy-only"))
+        self.assertIn("sent in", out)
+        [dest] = self.filed()
+        self.assertEqual(dest.parent.name, slug_of(str(self.there)))
+        self.assertTrue((dest.parent / SID_A / "subagents" / "agent-1.jsonl").is_file(),
+                        "the transcript's folder crossed too")
+        notes = [r for r in (json.loads(x) for x in dest.read_text().splitlines() if x.strip())
+                 if r.get("isMeta")]
+        self.assertEqual(len(notes), 1, "one move note, on the copy")
+        text = notes[0]["message"]["content"]
+        # 🛑 the two things a pushed session must not be told wrong: where it is, and that
+        # the machine it came from may be out of reach
+        self.assertIn("PUSHED from `here`", text)
+        self.assertIn("this copy runs in `%s`, picked for the move" % self.there, text)
+        self.assertNotIn("the same project, spelled differently", text)
+        self.assertNotIn("own copy of that folder", text)
+        # ⚠️ the push changes the note's first machine sentence and nothing after it: the
+        # hardware question was lost once, when the push's sentence took the whole block
+        self.assertIn("say which machine it belongs on", text)
+        self.assertTrue(self.src.is_file(), "the source transcript is never touched")
+        [d] = self.pushes()
+        self.assertFalse((d / (SID_A + ".jsonl")).exists(), "filed out of the push, not kept twice")
+        self.assertTrue((d / "manifest.json").is_file(), "the manifest stays as the record")
+        self.assertEqual(self.w.claude_calls(wait=0.2), [], "--copy-only starts nothing")
+
+    def test_stop_source_stops_the_source_HERE_only_after_the_far_side_prints_its_link(self):
+        """The one thing a push can do that a pull cannot: its source is on this machine,
+        so the same proved-pid stop a one-machine move uses applies — after the link."""
+        src_proc = self.w.spawn()
+        self.w.live(self.work, SID_A, src_proc.pid, cwd=self.here_only,
+                    bridge="cse_" + LINK_BARE)
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.there), "--stop-source"))
+        self.assertIn(LINK, out)
+        self.assertIn("stopped the source process", out)
+        src_proc.wait(timeout=10)
+        self.assertEqual(src_proc.returncode, -signal.SIGTERM)
+        self.assertEqual(os.path.realpath(self.w.claude_calls()[0]["cwd"]),
+                         os.path.realpath(str(self.there)))
+
+    def test_a_far_side_refusal_leaves_the_source_running_and_says_so(self):
+        src_proc = self.w.spawn()
+        self.w.live(self.work, SID_A, src_proc.pid, cwd=self.here_only)
+        r = self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                     "--cwd", str(self.remote / "not-made-yet"), "--stop-source")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("does not exist on lab", r.stderr)
+        self.assertIn("source here is untouched", r.stdout)
+        time.sleep(0.3)
+        self.assertIsNone(src_proc.poll())
+        self.assertEqual(self.filed(), [])
+
+    def test_the_refusals_name_the_way_that_works_and_send_nothing(self):
+        self.refused(self.csm("move", SID_A, "--to-machine", "here", "--to", "lab"),
+                     "is this machine")
+        self.refused(self.csm("move", SID_A, "--to-machine", "lab", "--from-machine",
+                              "desk", "--to", "lab"), "one move has one direction")
+        self.refused(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                              "--mirror-cwd"), "pick a folder that is there with --cwd")
+        self.refused(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                              "--copy-only", "--stop-source"),
+                     "needs the default Remote Control mode")
+        self.refused(self.csm("move", SID_A, "--to", "personal", "--cwd", str(self.there)),
+                     "on one machine its own folder is here")
+        self.assertEqual(self.pushes(), [], "a refusal sends nothing")
+
+    def test_from_staged_reads_only_a_manifest_a_push_wrote(self):
+        d = self.w.root / "not-a-push"
+        d.mkdir()
+        self.refused(self.csm("move", SID_A, "--from-staged", str(d), "--to", "lab"),
+                     "no readable manifest.json")
+        (d / "manifest.json").write_text(json.dumps({"push": 99, "origin": "x", "row": {}}))
+        self.refused(self.csm("move", SID_A, "--from-staged", str(d), "--to", "lab"),
+                     "not a push this version reads")
+
+    def test_a_folder_under_this_home_is_sent_as_the_same_folder_under_the_far_home(self):
+        """An unquoted `--cwd ~/claude` arrives already expanded to THIS home."""
+        out = self.ok(self.csm("move", SID_A, "--to-machine", "lab", "--to", "lab",
+                               "--cwd", str(self.w.home / "claude"), "--dry-run"))
+        self.assertIn("this copy runs in %s here" % (self.remote / "claude"), out)
+
+
 class RemoteHelper(unittest.TestCase):
     """The helper's `detail` and `mirror` modes, run the way ssh runs them (`python3 -I -`)."""
 

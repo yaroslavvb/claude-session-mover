@@ -625,6 +625,9 @@ never guessed, and so is a bare number unless an account is literally named that
 | `--mirror-cwd` | with `--from-machine`, when the session's folder is not on this machine: copy its **code** across first — git-tracked and untracked files, never the ignored ones, each under 25 MB, `.git` included. Data stays where it was made. A folder that already exists here is never written into |
 | `--copy-only` | do every refusal, the first-run gates, the copy and the move note — and start nothing. For a program that resumes the copy itself, under its own supervision |
 | `--from-account ACCOUNT` | take the copy in that account's home, when an earlier move left the same session id in more than one |
+| `--to-machine M` | **push** the session from this machine to M and resume it there, for a machine that cannot reach this one back (a lab box, a cloud machine). Run it where the session **is**. No csm needs to be installed on M: the engine crosses with the transcript. `--stop-source` works again, because the source is here: it is stopped once M prints the moved window's link (0.7.0) |
+| `--cwd DIR` | with `--to-machine` or `--from-machine`: resume in `DIR` on the target, which must exist there, instead of the session's own folder translated. For a folder with no twin there, such as a workspace that is not a repository (so `--mirror-cwd` cannot make one). The move note says the folder was picked, not translated. A folder under this home means the same folder under the target's home |
+| `--from-staged DIR` | the far half of `--to-machine`, which runs it for you: file the push in `DIR` and move it as `--from-machine` would |
 
 Without `--permission-mode`, the mode the session was running in is used, raised to the target home's
 `permissions.defaultMode` when that is stronger **and** the session recorded nothing, `default` or `auto` — an
@@ -649,6 +652,17 @@ how (`CSM_MACHINES`, `CSM_SYNC_DIRS`); otherwise a folder that is not here is a 
 wrong place. The transcript and its sibling directory cross in one `tar` pipe over ssh into `CSM_IMPORTS`, which
 stays as the record of what crossed, and from there the move is the ordinary one. Moving to the **same** account on
 another machine is allowed: it changes the machine, not the quota.
+
+**When the target cannot reach back, push instead** (`--to-machine M`, 0.7.0). A pull runs where the session is going
+and ssh-es to where it is, and a lab box or a cloud machine often has no route to a laptop at all. A push runs where
+the session is. It describes the session with the same helper a pull would run over there, then sends the manifest,
+this engine, the accounts table and machines file it runs with, and a launcher to `~/.local/state/claude-session-mover/push/<origin>-<id8>-<time>/`
+on M (`CSM_PUSH_DIR`). A second, compressed tar pipe sends the transcript and its folder; a dry run skips that one. Then
+M runs `move <id> --from-staged <that dir>`: the ordinary cross-machine move, with every refusal, the folder
+translation, the move note, the window and the wait for its link, all on M. Where M has a csm of its own
+(`CSM_REMOTE_CMD`), that one runs, with `CSM_ENGINE` pointed at the engine that crossed, so both halves read one
+manifest shape. The move note tells the moved session that it was pushed and may have no way back. The far side's
+output streams to your terminal, and the push ends by printing how to stop the moved window there.
 
 **A session something else owns is refused.** Where `CSM_BOTS_DIR` names a supervisor that keeps one persistent
 session (a bot, a chat bridge, a service), a plain `move` of that session would start a second copy nothing is

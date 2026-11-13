@@ -11,6 +11,52 @@ the tool depends on.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-11-13
+
+Asked for while moving a long-running session from the Intel (a Mac) to the lab box aifoundry2, Fri 13 Nov 2026:
+*"use claude session mover to move <session> to mlc account on aifoundry2 … Move the session there and continue it
+there"*, then *"Feel free to modify Claude session mover to support this kind of use case."* `--from-machine` could
+not do it: it runs on the machine the session goes to and ssh-es back to the one it is on, and aifoundry2 could not
+even resolve the Intel's name. No csm was installed there either.
+
+### Added
+
+- **`move --to-machine M`: push a session to a machine that cannot reach back.** It runs where the session is. The
+  session is resolved there the way a one-machine move resolves it, and the helper describes it there the way
+  `find --on` would from the other side. One tar pipe sends that manifest, the engine itself, the accounts table and
+  machines file it runs with, and a launcher to `~/.local/state/claude-session-mover/push/…` on M. A second sends
+  the transcript and its folder, gzip-compressed. M then runs `move <id> --from-staged <dir>`: the ordinary
+  cross-machine move, with its refusals, translation, note, window and link wait. M needs no csm of its own. Where
+  it has one (`CSM_REMOTE_CMD`), that one runs, with `CSM_ENGINE` pointed at the engine that crossed. A dry run
+  sends only the manifest, the engine, the configuration and the launcher.
+- **`--stop-source` works with a push**, because the source is on this machine. It is the same proved-pid stop a
+  one-machine move uses, and it runs only after the far side has printed the moved window's claude.ai link. The
+  source's own old link, which the far side's plan also prints, never counts as that proof.
+- **`move --cwd DIR`** (with `--to-machine` or `--from-machine`) resumes in a folder picked on the target, for a
+  folder with no twin there. A workspace that is not a repository is the motivating case: `--mirror-cwd` copies git
+  working trees only, so it cannot make one. The plan and the move note say the folder was **picked**, never "the
+  same project spelled differently". A folder under this home is sent home-relative.
+- **`move --from-staged DIR`**: the far half of a push. It reads only a manifest a push of the same shape wrote
+  (`push: 1`) and refuses anything else.
+- `CSM_PUSH_DIR`: where a push stages on the far side, relative to that machine's home.
+
+### Changed
+
+- The move note of a pushed session says the machine it came from may be unreachable, and to ask the user for what
+  stayed there rather than recreating it. Its other machine-move lines are unchanged: what is still running there,
+  and "say which machine it belongs on" before touching hardware.
+- A `--cwd` folder that does not exist on the target is refused as `--cwd <dir> does not exist on <machine>`, not
+  as a folder the session ran in.
+- `run_helper(…, local=True)` runs the helper on this machine even under the `CSM_REMOTE_LOCAL` test seam.
+
+### Tests
+
+- `PushToMachine`, 7 new tests, with the far side played by this process (`CSM_REMOTE_LOCAL`): a dry run that sends
+  only the manifest and is planned over there; a `--copy-only` push that files the transcript and its folder and
+  writes a true note; a full push whose `--stop-source` stops the source here only after the far side's link; a
+  far-side refusal that leaves the source running and says so; the flag refusals, which send nothing; a
+  `--from-staged` that refuses a foreign manifest; and a `--cwd` under this home that resolves under the far home.
+
 ## [0.6.6] — 2026-11-03
 
 Both halves of [#1](https://github.com/yaroslavvb/claude-session-mover/issues/1), found that afternoon in a dry

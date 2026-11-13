@@ -122,6 +122,7 @@ import socket
 import stat as statmod
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import uuid as uuidlib
@@ -133,7 +134,7 @@ try:                                      # POSIX only; the tool is macOS/Linux 
 except ImportError:                       # pragma: no cover
     pwd = None
 
-__version__ = "0.6.6"
+__version__ = "0.7.0"
 PROG = "claude-session-mover"
 
 HOME = Path(os.path.expanduser("~"))
@@ -360,6 +361,14 @@ LSOF_BIN = os.environ.get("CSM_LSOF") or "lsof"
 #: The system python, not this process's: the helper is standard-library-only on purpose so
 #: a machine with no toolchain installed still answers. Nothing of this file goes over.
 REMOTE_PYTHON = os.environ.get("CSM_REMOTE_PYTHON") or "/usr/bin/python3"
+#: Where `move --to-machine` stages a PUSH on the other machine, relative to THAT machine's
+#: home: the manifest, the transcript and its folder, this engine, the configuration the
+#: move was made with, and a launcher that runs the two together. Kept afterwards as the
+#: record of what crossed, the way `CSM_IMPORTS` keeps a pull's.
+PUSH_REL = (os.environ.get("CSM_PUSH_DIR") or ".local/state/claude-session-mover/push").strip("/")
+#: The manifest's shape. The far side refuses any other, so a push between two versions that
+#: disagree about it stops before a byte is filed rather than misreading it.
+PUSH_VERSION = 1
 
 #: The apiError an assistant line carries when the account hit a limit. Its
 #: `apiErrorParams.rate_limit_info` has `rateLimitType` and `resetsAt`; when that is
@@ -3788,7 +3797,7 @@ def remote_env():
     return None
 
 
-def run_helper(m, *args, timeout: int = 300) -> dict:
+def run_helper(m, *args, timeout: int = 300, local: bool = False) -> dict:
     """One `REMOTE_HELPER` mode on machine `m` — or here, for `find` with no `--on`.
 
     🛑 `-I`, AND IT IS A SAFETY FLAG, not tidiness. `python3 -` prepends the CURRENT
@@ -3798,6 +3807,9 @@ def run_helper(m, *args, timeout: int = 300) -> dict:
     AttributeError or runs that file's code. Measured: a stray `re.py` in the working
     directory broke every mode of the helper. `-I` also drops `PYTHONPATH` and the user
     site directory, which the helper does not want either: it is standard library only.
+
+    `local=True` is THIS machine whatever the test seam says: a push describes the session
+    where it IS, and under `CSM_REMOTE_LOCAL` every other helper run is "the other machine".
     """
     py = sys.executable if (m is None or _remote_local()) else REMOTE_PYTHON
     where = m or machine()
@@ -3805,7 +3817,7 @@ def run_helper(m, *args, timeout: int = 300) -> dict:
         r = subprocess.run(remote_argv(m, [py, "-I", "-"] + [str(a) for a in args]),
                            input=REMOTE_HELPER, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, universal_newlines=True,
-                           timeout=timeout, env=remote_env())
+                           timeout=timeout, env=None if local else remote_env())
     except subprocess.TimeoutExpired:
         die("%s did not answer within %ss (try `ssh %s true` first)" % (where, timeout, where))
     except OSError as e:
@@ -4009,19 +4021,35 @@ def origin_account(m: str, c: dict, accts: list = None) -> Account:
 
 def remote_session(args, accts: list) -> Session:
     """`--from-machine M`: find the session on M and describe it as a `Session` whose
-    transcript path is where it WILL be staged here. Nothing is copied yet."""
+    transcript path is where it WILL be staged here. Nothing is copied yet.
+
+    `--from-staged DIR` takes the same road without asking M anything: the far half of a
+    `move --to-machine` push, where the machine the session came from wrote down the very
+    row and detail its helper would have answered (`load_push`), because THIS machine may
+    have no route back to it at all — the reason a push exists.
+    """
     m = args.from_machine
     me = machine()
+    staged = getattr(args, "staged", None) or {}
     if m == me:
         die("--from-machine %s is this machine (%s); drop the flag" % (m, me))
     # Before the far side is even asked: where the copy would be staged.
     check_imports(accts)
     known = known_machines()
-    if known and m not in known and not _remote_local():
+    # ⚠️ Not for a push: nothing is ever sent to the origin of one, so a machine this side's
+    # configuration does not name is a label on the record, not a typo to refuse.
+    if known and m not in known and not _remote_local() and not staged:
         die("'%s' is not a machine this tool knows (%s): fix the `machines` column of %s, "
             "or name it in %s" % (m, ", ".join(sorted(known)), tilde(ACCOUNTS_FILE),
                                   tilde(MACHINES_FILE)))
-    found = find_rows(m, args.session, args.all)
+    if staged:
+        found = [staged["row"]]
+        want = (args.session or "").strip().lower()
+        if want and not found[0].get("id", "").lower().startswith(want):
+            die("--from-staged %s holds session %s, not %r" % (staged["dir"],
+                                                               found[0].get("id"), want))
+    else:
+        found = find_rows(m, args.session, args.all)
     if not found:
         die("no session on %s matches %r — every ~/.claude* home there was searched (the "
             "default one too, where the desktop app keeps its sessions) and the desktop "
@@ -4038,10 +4066,28 @@ def remote_session(args, accts: list) -> Session:
     c = found[0]
     # The bare bridge id goes with the local one: a server child over there names only the
     # bridge id in its argv, so without it `detail` reports no owner at all (see `detail`).
-    det = run_helper(m, "detail", c["path"], c["id"], c.get("bridge") or "") or {}
+    if staged:
+        det = dict(staged.get("detail") or {})
+        det["pushed"] = True
+        det["staged_dir"] = staged["dir"]
+    else:
+        det = run_helper(m, "detail", c["path"], c["id"], c.get("bridge") or "") or {}
     cwd, folder = c.get("cwd") or "", c["folder"]
     here_cwd = translate_cwd(m, cwd, c["path"])
-    if here_cwd:
+    chosen = (getattr(args, "cwd", None) or "").strip()
+    if chosen:
+        # 🛑 `--cwd`: a folder PICKED for the copy, because the one it ran in has no twin
+        # here (a workspace that is not a repository, so `--mirror-cwd` cannot make one).
+        # It is never "the same project spelled differently", and the note says which.
+        chosen = os.path.normpath(os.path.expanduser(chosen))
+        if not os.path.isabs(chosen):
+            die("--cwd takes an absolute folder on %s, or one under ~/ (got %r)"
+                % (me, args.cwd))
+        det = dict(det)
+        det["origin_cwd"] = cwd
+        det["cwd_chosen"] = True
+        cwd, folder = chosen, re.sub(r"[^A-Za-z0-9]", "-", chosen)
+    elif here_cwd:
         # The same project in this machine's spelling. The copy is filed under the folder
         # name the CLI gives THAT spelling here, not the origin's: every non-alphanumeric
         # character becomes `-`.
@@ -4099,10 +4145,362 @@ def stage_remote(s: Session) -> None:
         names.append(Path(s.origin_path).stem)
     if s.transcript.exists():
         s.transcript.unlink()          # a staging copy from an earlier attempt, never a home
+    if s.detail.get("staged_dir"):
+        stage_pushed(s, names)
+        return
     tar_across(s.origin, str(Path(s.origin_path).parent), names, s.transcript.parent)
     if not s.transcript.is_file():
         die("the copy from %s did not produce %s" % (s.origin, tilde(s.transcript)))
     log("staged %s:%s -> %s" % (s.origin, s.origin_path, s.transcript))
+
+
+def stage_pushed(s: Session, names: list) -> None:
+    """File a PUSH into the staging area: `stage_remote` with nothing left to fetch.
+
+    `move --to-machine` already sent the transcript and its folder into the push directory,
+    so each is moved into the very place a pull stages it, which is what every later step
+    reads. Moved, not copied: the folder can be gigabytes of subagent transcripts, and the
+    push directory keeps the manifest, the engine and the configuration as the record
+    either way. A folder an earlier attempt already staged is merged into through the same
+    local tar a pull uses, never replaced.
+    """
+    src = Path(s.detail["staged_dir"])
+    dest = s.transcript.parent
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        die("cannot create %s on %s to file the push into: %s" % (tilde(dest), machine(), e))
+    if not (src / names[0]).is_file():
+        die("the push in %s holds no %s: the transcript never arrived (a dry run sends only "
+            "the manifest, the engine and its configuration)" % (tilde(src), names[0]))
+    for n in names:
+        a, b = src / n, dest / n
+        if not a.exists():
+            continue
+        if b.is_dir() and not b.is_symlink():
+            tar_across(None, str(src), [n], dest)
+            continue
+        try:
+            shutil.move(str(a), str(b))
+        except (OSError, shutil.Error) as e:
+            die("filing %s from the push into %s failed: %s" % (n, tilde(dest), e))
+    if not s.transcript.is_file():
+        die("the push from %s did not produce %s" % (s.origin, tilde(s.transcript)))
+    log("staged %s:%s -> %s (pushed into %s)" % (s.origin, s.origin_path, s.transcript, src))
+
+
+def load_push(d: str) -> dict:
+    """The manifest `move --to-machine` left in DIR, checked before anything reads it."""
+    p = Path(os.path.expanduser(d)) / "manifest.json"
+    try:
+        man = json.loads(p.read_text())
+    except (OSError, ValueError) as e:
+        die("--from-staged %s: no readable manifest.json there (%s). It is the far half of "
+            "`move --to-machine` and reads only what that wrote" % (d, e.__class__.__name__))
+        return {}
+    row = man.get("row") if isinstance(man, dict) else None
+    if (not isinstance(man, dict) or man.get("push") != PUSH_VERSION or not man.get("origin")
+            or not isinstance(row, dict) or not row.get("id") or not row.get("path")
+            or not row.get("folder")):
+        die("--from-staged %s: manifest.json is not a push this version reads (push %r; %s %s "
+            "reads push %d). Run the same version on both machines"
+            % (d, man.get("push") if isinstance(man, dict) else None, PROG, __version__,
+               PUSH_VERSION))
+    man["dir"] = str(p.parent)
+    return man
+
+
+def push_tar(m, src_dir: str, names: list, rel: str, compress: bool = False,
+             timeout: int = 3600) -> None:
+    """Copy `names` (relative to `src_dir` HERE) into `~/<rel>` on `m` through one tar pipe:
+    `tar_across` the other way round. The far side makes the folder with umask 077 first,
+    because what crosses is conversation text.
+
+    The name list goes over stdin NUL-separated, as in `tar_across`, so no file name is
+    ever on a command line; `COPYFILE_DISABLE=1` for the same AppleDouble reason.
+    """
+    z = "z" if compress else ""
+    send = ["env", "COPYFILE_DISABLE=1", "tar", "-C", src_dir, "-c%sf" % z, "-",
+            "--null", "-T", "-"]
+    there = '"$HOME"/' + shlex.quote(rel)
+    recv = remote_argv(m, ["sh", "-c", "umask 077 && mkdir -p %s && tar -C %s -x%spf -"
+                           % (there, there, z)])
+    p1 = p2 = None
+    try:
+        p1 = subprocess.Popen(send, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+        p2 = subprocess.Popen(recv, stdin=p1.stdout, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=remote_env())
+        # 🛑 The same two rules as `tar_across`: this process must not hold the read end
+        # open, and `p1.stderr` is closed by hand once read.
+        p1.stdout.close()
+        p1.stdin.write(b"".join(n.encode("utf-8", "surrogateescape") + b"\0" for n in names))
+        p1.stdin.close()
+        _, err2 = p2.communicate(timeout=timeout)
+        err1 = p1.stderr.read()
+        p1.stderr.close()
+        p1.wait(timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        for p in (p1, p2):
+            if p is not None and p.poll() is None:
+                p.kill()
+        die("sending to %s failed: %s" % (m, e))
+    if p1.returncode or p2.returncode:
+        die("sending to %s failed (send exit %s, receive exit %s): %s"
+            % (m, p1.returncode, p2.returncode,
+               (err2 or err1 or b"").decode("utf-8", "replace").strip()[-300:]))
+
+
+def push_launcher(m: str, me: str, accounts: bool, machines: bool) -> str:
+    """The `csm` a push leaves beside the engine it sent: that engine, run with the
+    configuration the move was made with, so a later `stop` over there sees the window
+    the move opened (the tmux session name is part of what it recognises)."""
+    py = sys.executable if _remote_local() else REMOTE_PYTHON
+    out = ["#!/bin/sh",
+           "# %s as `move --to-machine` left it on %s, sent from %s on %s: the engine"
+           % (PROG, m, me, time.strftime("%a %d %b %Y %H:%M %Z")),
+           "# and the configuration that move was made with. Run it as <this dir>/csm <command>.",
+           'D=$(cd "$(dirname "$0")" && pwd)',
+           "CSM_MACHINE=%s; export CSM_MACHINE" % shlex.quote(m)]
+    if accounts:
+        out.append('CSM_ACCOUNTS="$D/accounts.tsv"; export CSM_ACCOUNTS')
+    if machines:
+        out.append('CSM_MACHINES="$D/machines.json"; export CSM_MACHINES')
+    for var in ("CSM_SYNC_DIRS", "CSM_TMUX_SESSION"):
+        v = os.environ.get(var)
+        if v:
+            out.append("%s=%s; export %s" % (var, shlex.quote(v), var))
+    out.append('exec %s "$D/engine" "$@"' % shlex.quote(py))
+    return "\n".join(out) + "\n"
+
+
+def push_leg(m: str, rel: str, fwd: list, me: str, skip_link: str = "") -> tuple:
+    """Run `move … --from-staged` on `m`, streaming everything it says to this terminal.
+
+    Returns `(exit code, the claude.ai link the moved window printed, which csm ran)`. The
+    link is read only AFTER the far side's ✅ line, and never the source's own: the plan
+    above that line prints the session's old link (`now at …`), which is exactly the one a
+    stop here must not take for proof that the copy connected.
+    """
+    there = '"$HOME"/' + shlex.quote(rel)
+    words = " ".join(_remote_word(a) for a in fwd)
+    path = "PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH; export PATH"
+    sent = ('echo "csm: on %s, running the engine sent from %s"; exec %s/csm %s'
+            % (m, me, there, words))
+    if REMOTE_CMD:
+        # Where M has a csm of its own, THAT one runs — its table, meter and log are M's —
+        # with the engine pointed at the one sent, so both halves read one manifest shape.
+        toks = shlex.split(REMOTE_CMD)
+        script = ('%s; if [ -x %s ]; then echo "csm: on %s, its own csm with the engine sent '
+                  'from %s"; CSM_ENGINE=%s/engine; export CSM_ENGINE; exec %s %s; else %s; fi'
+                  % (path, _remote_word(toks[0]), m, me, there,
+                     " ".join(_remote_word(a) for a in toks), words, sent))
+    else:
+        script = "%s; %s" % (path, sent)
+    log("push %s: %s" % (m, script))
+    try:
+        p = subprocess.Popen(remote_argv(m, ["sh", "-c", script]), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, env=remote_env(),
+                             universal_newlines=True, bufsize=1)
+    except OSError as e:
+        die("could not reach %s: %s" % (m, e))
+        return 1, "", ""
+    link, after, ran = "", False, ""
+    for line in p.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        if not ran and line.startswith("csm: on %s," % m):
+            ran = "own" if "its own csm" in line else "sent"
+        if "✅" in line:
+            after = True
+        if after:
+            for u in re.findall(r"https://claude\.ai/code/session_[A-Za-z0-9]+", line):
+                if u != skip_link:
+                    link = u
+    rc = p.wait()
+    log("push %s: exit %s%s" % (m, rc, (", " + link) if link else ""))
+    return rc, link, ran
+
+
+def do_push(args, accts: list) -> int:
+    """`move --to-machine M`: the PUSH, run on the machine the session is ON.
+
+    🛑 FOR A TARGET THAT CANNOT REACH BACK. A pull (`--from-machine`) runs where the session
+    is going and ssh-es to where it is, and a lab box, a cloud machine or anything on
+    another network often has no route to a laptop at all (measured Fri 13 Nov 2026: the
+    lab box aifoundry2 could not even resolve the Intel's name, while the Intel reached it
+    in one hop). So the push does a pull's remote half HERE, where the session is, and
+    hands M everything a pull would have fetched:
+
+    1. the session is resolved here, exactly as a one-machine move resolves it, and the
+       local helper describes it the way `find --on <here>` would from over there;
+    2. one tar pipe sends that description (the manifest), THIS engine, the accounts table
+       and machines file it runs with, and a launcher; a second sends the transcript and
+       its folder, compressed (a dry run sends only the first);
+    3. M runs `move <id> --from-staged <dir>`: the ordinary cross-machine move — every
+       refusal, the folder translation (`--cwd` to pick one instead), the move note, the
+       window and the wait for its link — with the engine sent, so the two halves always
+       agree on the manifest;
+    4. and since the SOURCE is on this machine, `--stop-source` is possible again: it is
+       carried out here once M has printed the moved window's claude.ai link, by the same
+       proved-pid stop a one-machine move uses.
+    """
+    m = args.to_machine
+    me = machine()
+    if m == me:
+        die("--to-machine %s is this machine (%s): drop the flag to move between two homes "
+            "here" % (m, me))
+    for flag, why in (
+            ("from_machine", "--from-machine brings a session HERE and --to-machine sends one "
+                             "THERE: one move has one direction"),
+            ("from_staged", "--from-staged is what --to-machine runs on the far side, not a "
+                            "flag to type with it"),
+            ("mirror_cwd", "--mirror-cwd reads code from the machine a session is on while "
+                           "the move runs where it goes, so a push cannot ask for it: clone "
+                           "the code on %s first, or pick a folder that is there with --cwd"
+                           % m),
+            ("foreground", "--foreground resumes in THIS terminal, and a push resumes on %s: "
+                           "drop it" % m)):
+        if getattr(args, flag, None):
+            die(why)
+    known = known_machines()
+    if known and m not in known and not _remote_local():
+        die("'%s' is not a machine this tool knows (%s): fix the `machines` column of %s, "
+            "or name it in %s" % (m, ", ".join(sorted(known)), tilde(ACCOUNTS_FILE),
+                                  tilde(MACHINES_FILE)))
+    if args.stop_source and (args.copy_only or args.no_remote_control):
+        die("--stop-source needs the default Remote Control mode: the claude.ai link the new "
+            "window prints on %s is the proof it connected, and without that proof the "
+            "source must keep running" % m)
+    sp = resolve_spec(args.session, accts)
+    rows = all_sessions(accts, ALL_LIMIT if args.all else max(DEFAULT_LIMIT, 60), pin=sp.pin)
+    if getattr(args, "from_account", None):
+        src = resolve(args.from_account, accts)
+        rows = [r for r in rows if r.account.name == src.name]
+    s = pick_resolved(sp, rows)
+    owner = owner_of(s.local_id)
+    if owner and not args.copy_only:
+        die("session %s is %s's own session: a push would start a SECOND copy on %s that "
+            "nothing is talking to, while %s kept answering here. Have %s change account or "
+            "machine itself" % (s.short, owner, m, owner, owner))
+    # `auto` is read HERE: the meter is about accounts, and this is where it is configured.
+    to_word = args.to
+    if (args.to or "").strip().lower() == "auto":
+        to_word = auto_target(s, accts).name
+    cwd_word = (getattr(args, "cwd", None) or "").strip()
+    if cwd_word:
+        # An unquoted `~/x` reaches this process already expanded to THIS home, and a
+        # folder under this home means the same folder under M's: send it home-relative.
+        h = str(HOME).rstrip("/")
+        if cwd_word == h:
+            cwd_word = "~"
+        elif cwd_word.startswith(h + "/"):
+            cwd_word = "~/" + cwd_word[len(h) + 1:]
+    found = run_helper(None, "find", s.local_id, "36500", local=True).get("candidates") or []
+    real = os.path.realpath(str(s.transcript))
+    c = next((r for r in found if os.path.realpath(r.get("path") or "") == real), None)
+    if not c:
+        die("the helper here could not describe %s (%s), so there is no manifest to send: "
+            "nothing was sent to %s" % (s.short, tilde(s.transcript), m))
+    det = run_helper(None, "detail", c["path"], c["id"], c.get("bridge") or "",
+                     local=True) or {}
+    rel = "%s/%s-%s-%s" % (PUSH_REL, re.sub(r"[^A-Za-z0-9_.-]", "-", me), s.short,
+                           time.strftime("%Y%m%d-%H%M%S"))
+    sib = s.sibling if s.sibling.is_dir() else None
+    print(f"PUSH  {s.label}")
+    print(f"      {s.handle} ({s.account.email or 'no login'})  →  {to_word} on {m}")
+    print(f"      session {s.local_id}   in {s.cwd}")
+    print("      source: " + (f"live, pid {s.pid}" if s.live else "not running")
+          + (f", {s.status}" if s.status else "")
+          + (f"   ⚠ out of quota ({s.quota.get('kind') or s.quota.get('message') or '?'})"
+             if s.quota else ""))
+    what = "the manifest, this engine (%s %s), its configuration and a launcher" % (
+        PROG, __version__)
+    if not args.dry_run:
+        what += ", then %s (%s)%s, compressed" % (
+            s.transcript.name, human_bytes(s.transcript.stat().st_size),
+            " and %s/ (%d files, %s)" % (sib.name, det.get("sibling_files", 0),
+                                         human_bytes(det.get("sibling_bytes", 0)))
+            if sib else "")
+    print(f"      sends to ~/{rel} on {m}: {what}")
+    if args.stop_source:
+        print(f"      once {m} prints the moved window's link, the source HERE is stopped "
+              "(its pid proved first)")
+    print(f"      the move itself runs on {m}; its plan follows\n", flush=True)
+    with tempfile.TemporaryDirectory(prefix="csm-push-") as td:
+        tdp = Path(td)
+        names = ["manifest.json", "engine", "csm"]
+        man = {"push": PUSH_VERSION, "origin": me, "to_machine": m,
+               "by": "%s %s" % (PROG, __version__), "at": time.time(), "row": c,
+               "detail": det}
+        (tdp / "manifest.json").write_text(json.dumps(man, indent=1))
+        shutil.copyfile(os.path.realpath(__file__), str(tdp / "engine"))
+        for path, name in ((ACCOUNTS_FILE, "accounts.tsv"), (MACHINES_FILE, "machines.json")):
+            if path.is_file():
+                shutil.copyfile(str(path), str(tdp / name))
+                names.append(name)
+        (tdp / "csm").write_text(push_launcher(m, me, "accounts.tsv" in names,
+                                               "machines.json" in names))
+        for name in names:
+            os.chmod(str(tdp / name), 0o700 if name in ("engine", "csm") else 0o600)
+        push_tar(m, td, names, rel)
+    if not args.dry_run:
+        print("sending %s%s to %s ..." % (s.transcript.name,
+                                          " and %s/" % sib.name if sib else "", m), flush=True)
+        t0 = time.time()
+        push_tar(m, str(s.transcript.parent),
+                 [s.transcript.name] + ([sib.name] if sib else []), rel, compress=True)
+        print("  sent in %.0f s\n" % (time.time() - t0), flush=True)
+    fwd = ["move", s.local_id, "--from-staged", "~/" + rel, "--to", to_word]
+    for flag, word in (("dry_run", "--dry-run"), ("no_remote_control", "--no-remote-control"),
+                       ("copy_only", "--copy-only")):
+        if getattr(args, flag, False):
+            fwd.append(word)
+    if args.permission_mode:
+        fwd += ["--permission-mode", args.permission_mode]
+    if args.name:
+        fwd += ["--name", args.name]
+    if cwd_word:
+        fwd += ["--cwd", cwd_word]
+    rc, link, ran = push_leg(m, rel, fwd, me, skip_link=s.url)
+    if args.dry_run:
+        print(f"\n(push dry run: only the manifest, this engine, its configuration and a "
+              f"launcher went to ~/{rel} on {m}, so it could plan the move; the transcript was "
+              "not sent and nothing was started)")
+        log(f"DRY RUN push {s.local_id} {s.account.name} -> {to_word} on {m}: exit {rc}")
+        return rc
+    if rc != 0:
+        print(f"\n⚠ {m} ended with exit {rc}, so the source here is untouched"
+              + (f" and still running (pid {s.pid})" if s.live else "")
+              + f". What crossed is kept in ~/{rel} on {m}.")
+        log(f"push {s.local_id} {s.account.name} -> {to_word} on {m} FAILED: exit {rc}")
+        return rc
+    # 🛑 `<account>@<machine>`, the one spelling no account HERE can have: a waker that reads
+    # this log for "which copy is live" (`MOVED <id> <from> -> <to>`) must never take a copy on
+    # this machine for the target of a move that left it.
+    try:
+        log_to = resolve(to_word, accts).name
+    except Refusal:
+        log_to = to_word
+    log(f"MOVED {s.local_id} {s.account.name} -> {log_to}@{m} (pushed from {me}): "
+        + (link or "no link read back"))
+    print("")
+    if args.stop_source:
+        if link:
+            print(f"  source        {stop_source(s)}")
+        else:
+            print(f"  source        LEFT RUNNING: no claude.ai link was read back from {m}, "
+                  "so --stop-source was not carried out")
+    elif s.live and not args.copy_only:
+        print(f"  source        still running here (pid {s.pid}): close or archive it in "
+              f"{s.account.label}'s app so only one copy answers")
+    stop_cmd = (f"csm --machine {m} stop {s.short}" if ran == "own"
+                else f"ssh {m} '~/{rel}/csm stop {s.short}'")
+    print(f"  record        ~/{rel} on {m} (the manifest, and the engine and configuration "
+          "the move ran with)")
+    if not args.copy_only:
+        print(f"  to end it     {stop_cmd}")
+    return 0
 
 
 def mirror_blockers(s: Session, plan: dict) -> list:
@@ -4895,6 +5293,9 @@ def preflight(s: Session, tgt: Account, mode: str, accts=None, mirror: bool = Fa
     if not Path(s.cwd).is_dir():
         if s.origin and mirror:
             pass                     # `mirror_cwd` creates it, after every refusal is known
+        elif s.origin and s.detail.get("cwd_chosen"):
+            stop.append("--cwd %s does not exist on %s: make it there first, or pick a "
+                        "folder that does" % (s.cwd, machine()))
         elif s.origin:
             stop.append("session %s ran in %s on %s, and that folder does not exist on %s "
                         "— pass --mirror-cwd to copy its CODE from %s (git-tracked and "
@@ -5508,16 +5909,36 @@ def move_note(s: Session, tgt: Account, mirror: dict = None, when: str = "") -> 
                      "the preserved thinking from the earlier turns, so re-read the "
                      "conversation before relying on a conclusion drawn in it."
                      % (src_mail, tgt.email or "the target home's login", tgt.home))
-    if s.origin and s.detail.get("origin_cwd"):
+    if s.origin and s.detail.get("cwd_chosen"):
+        # 🛑 NOT "the same project, spelled differently": `--cwd` picked another folder,
+        # and saying otherwise would send the session looking for files that never crossed.
+        lines.append("- On `%s` this session ran in `%s`. That folder has no twin here, so "
+                     "this copy runs in `%s`, picked for the move: a path above under `%s` "
+                     "names a folder on `%s`, not one on this machine."
+                     % (s.origin, s.detail["origin_cwd"], s.cwd, s.detail["origin_cwd"],
+                        s.origin))
+    elif s.origin and s.detail.get("origin_cwd"):
         lines.append("- On `%s` this folder is `%s`; here it is `%s`: the same project, "
                      "spelled differently because the two machines' paths differ. A path "
                      "above in `%s`'s spelling means this folder."
                      % (s.origin, s.detail["origin_cwd"], s.cwd, s.origin))
     if s.origin:
-        lines.append("- Shell commands now run on `%s`, not `%s`. Anything tied to `%s` - "
-                     "a device attached to it, a file only it has, a job the earlier turns "
-                     "started there - is reached with `ssh %s '<command>'`, if this machine "
-                     "can reach it at all." % (here, s.origin, s.origin, s.origin))
+        # ⚠️ Only this first sentence differs for a push; every line below it (what stayed
+        # running there, the hardware question) is said about a push too.
+        if s.detail.get("pushed"):
+            lines.append("- Shell commands now run on `%s`, not `%s`. The move was PUSHED "
+                         "from `%s`, because this machine may have no route back to it: "
+                         "anything tied to `%s` - a device attached to it, a file only it "
+                         "has, a job the earlier turns started there - is out of reach from "
+                         "here unless `ssh %s true` works. Ask the user for what you need "
+                         "from it rather than recreating it here."
+                         % (here, s.origin, s.origin, s.origin, s.origin))
+        else:
+            lines.append("- Shell commands now run on `%s`, not `%s`. Anything tied to `%s` "
+                         "- a device attached to it, a file only it has, a job the earlier "
+                         "turns started there - is reached with `ssh %s '<command>'`, if "
+                         "this machine can reach it at all." % (here, s.origin, s.origin,
+                                                                s.origin))
         if mirror and mirror.get("files") is not None:
             skipped = mirror.get("skipped") or []
             left = max(0, int(mirror.get("all_bytes") or 0) - int(mirror.get("bytes") or 0))
@@ -5532,6 +5953,8 @@ def move_note(s: Session, tgt: Account, mirror: dict = None, when: str = "") -> 
                 % (mirror_top(s, mirror), s.origin, when, mirror.get("branch") or "?",
                    mirror.get("head") or "?", mirror.get("dirty", 0), s.origin,
                    len(skipped), MIRROR_FILE_MAX // 2 ** 20, human_bytes(left), s.origin))
+        elif s.detail.get("cwd_chosen"):
+            pass                     # the `--cwd` line above already said what this folder is
         elif s.cwd and in_sync_dir(s.cwd):
             lines.append("- `%s` is inside a synced directory, the same folder `%s` has: "
                          "its files are the ones the earlier turns saw once the sync has "
@@ -6184,11 +6607,33 @@ def target_quota_note(tgt: Account) -> str:
 
 
 def do_move(args, accts: list) -> int:
+    if getattr(args, "to_machine", None):
+        return do_push(args, accts)
+    staged_dir = getattr(args, "from_staged", None) or ""
+    if staged_dir:
+        # The far half of a push: everything below is the ordinary `--from-machine` move,
+        # reading the manifest the pushing side wrote instead of asking a machine this one
+        # may have no route to.
+        if getattr(args, "from_machine", None):
+            die("--from-staged is the far half of a push, whose manifest names the machine "
+                "the session came from: drop --from-machine")
+        if getattr(args, "mirror_cwd", False):
+            die("--mirror-cwd reads code from the machine a session is on, and a pushed move "
+                "has no way back to it: put the folder here first, or pick one with --cwd")
+        args.staged = load_push(staged_dir)
+        args.from_machine = args.staged["origin"]
     origin = getattr(args, "from_machine", None) or ""
     want_mirror = bool(getattr(args, "mirror_cwd", False))
     copy_only = bool(getattr(args, "copy_only", False))
     if want_mirror and not origin:
         die("--mirror-cwd goes with --from-machine: on one machine the folder is already here")
+    if getattr(args, "cwd", None):
+        if not origin:
+            die("--cwd picks the folder a session resumes in on ANOTHER machine (with "
+                "--from-machine or --to-machine): on one machine its own folder is here")
+        if want_mirror:
+            die("--cwd picks a folder that is already there and --mirror-cwd makes one: pass "
+                "one or the other")
     if copy_only and args.stop_source:
         die("--copy-only starts nothing, so it stops nothing either: whatever resumes the "
             "copy is what stops the source first")
@@ -6294,7 +6739,13 @@ def do_move(args, accts: list) -> int:
         plan.append(f"      FROM THE MACHINE {origin}: {s.origin_path}"
                     + (f"  [desktop app session {s.desktop.get('sessionId')}]"
                        if s.desktop else ""))
-        if s.detail.get("origin_cwd"):
+        if s.detail.get("pushed"):
+            plan.append(f"      PUSHED from {origin} into {tilde(s.detail['staged_dir'])}: "
+                        f"nothing here asks {origin} anything, so it may be unreachable")
+        if s.detail.get("cwd_chosen"):
+            plan.append(f"      folder: it ran in {s.detail['origin_cwd']} on {origin}; this "
+                        f"copy runs in {s.cwd} here, picked with --cwd")
+        elif s.detail.get("origin_cwd"):
             plan.append(f"      folder: {s.detail['origin_cwd']} on {origin} is {s.cwd} "
                         f"here (the same relative path; the two machines spell it "
                         f"differently)")
@@ -6316,7 +6767,7 @@ def do_move(args, accts: list) -> int:
                         f"~{human_bytes(left_b)} (git-ignored files and "
                         f"{len(mplan.get('skipped') or [])} over "
                         f"{MIRROR_FILE_MAX // 2 ** 20} MB)")
-        elif Path(s.cwd).is_dir():
+        elif Path(s.cwd).is_dir() and not s.detail.get("cwd_chosen"):
             if in_sync_dir(s.cwd):
                 plan.append(f"      cwd exists here: the same synced folder as on {origin}, "
                             f"so its files are the ones the earlier turns saw, as soon as "
@@ -6345,10 +6796,16 @@ def do_move(args, accts: list) -> int:
                % (Path(s.origin_path).stem, s.detail.get("sibling_files", 0),
                   human_bytes(s.detail.get("sibling_bytes", 0)))
                if s.detail.get("sibling_files") else "")
-        fetch_steps.append("fetch %s%s from %s over ssh into %s (kept there as the record "
-                           "of what crossed)"
-                           % (Path(s.origin_path).name, sib, origin,
-                              tilde(s.transcript.parent)))
+        if s.detail.get("staged_dir"):
+            fetch_steps.append("file %s%s from the push in %s into %s (the manifest stays "
+                               "there as the record of what crossed)"
+                               % (Path(s.origin_path).name, sib,
+                                  tilde(s.detail["staged_dir"]), tilde(s.transcript.parent)))
+        else:
+            fetch_steps.append("fetch %s%s from %s over ssh into %s (kept there as the "
+                               "record of what crossed)"
+                               % (Path(s.origin_path).name, sib, origin,
+                                  tilde(s.transcript.parent)))
         if mplan and mplan.get("files") is not None:
             fetch_steps.append("mirror the code into %s on %s"
                                % (mirror_top(s, mplan), machine()))
@@ -6503,7 +6960,9 @@ def do_move(args, accts: list) -> int:
               f"machine: every\n                shell command it runs from here runs here)")
         print(f"  source kept   {origin}:{s.origin_path}   (staged copy: "
               f"{tilde(s.transcript)})")
-        print(f"  on {origin:<11} the original is NOT stopped"
+        print(f"  on {origin:<11} the original is "
+              + ("not stopped from here: the push on %s stops it if it was given "
+                 "--stop-source" % origin if s.detail.get("pushed") else "NOT stopped")
               + (f" — {len(s.detail.get('left') or [])} process(es) it started are still "
                  f"running there" if s.detail.get("left") else "")
               + (". It is still open in the DESKTOP APP there: do not type to it, and "
@@ -11412,6 +11871,21 @@ def main(argv: list) -> int:
     pm.add_argument("--from-account", metavar="ACCOUNT", dest="from_account",
                     help="take the copy in THIS account's home, when an earlier move left "
                          "the same session id in more than one")
+    pm.add_argument("--to-machine", metavar="M", dest="to_machine",
+                    help="PUSH the session from this machine to M and resume it there, for "
+                         "a machine that cannot reach this one back (a lab box, a cloud "
+                         "machine). Run it where the session IS: the transcript, its folder "
+                         "and this engine cross over ssh and M runs the move. No csm needs "
+                         "to be installed on M. With --stop-source the source HERE is "
+                         "stopped once M prints the moved window's link")
+    pm.add_argument("--cwd", metavar="DIR",
+                    help="with --to-machine or --from-machine: resume in DIR on the target "
+                         "(it must exist there) instead of the session's own folder, for a "
+                         "folder with no twin on that machine. A folder under this home "
+                         "means the same folder under the target's home")
+    pm.add_argument("--from-staged", metavar="DIR", dest="from_staged",
+                    help="the far half of --to-machine, which runs it for you: file the "
+                         "push in DIR and move it as --from-machine would")
 
     pr = sub.add_parser("revive", help="bring back a session that stopped — a limit, a "
                                        "restart, a disconnect",

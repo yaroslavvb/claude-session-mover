@@ -122,6 +122,32 @@ csm move <id> --from-machine laptop --to work --mirror-cwd
 - Moving to the **same account** on another machine is allowed: it changes the machine, not
   the quota.
 
+## To a machine that cannot reach back: `--to-machine` (a push)
+
+A lab box or a cloud machine often has no route back to a laptop, so `--from-machine` run over
+there has nothing to pull from. Push instead, from the machine the session is **on**:
+
+```
+csm move <id> --to-machine aifoundry2 --to mlc --cwd /home/me/git/proj --dry-run
+csm move <id> --to-machine aifoundry2 --to mlc --cwd /home/me/git/proj --stop-source
+```
+
+- **No csm is needed on the target.** The engine crosses with the transcript, the target runs
+  the ordinary move (`--from-staged`), and its plan and output stream back to you. Read that plan
+  as you would any other.
+- **`--stop-source` works with a push**, because the source is local. It stops only after the
+  far side prints the moved window's link, never on the source's own old link.
+- **`--cwd DIR`** picks the folder on the target when the session's own folder has no twin
+  there: a workspace that is not a repository, which `--mirror-cwd` cannot make. It must exist
+  on the target, and the move note says it was picked, not translated.
+- **Only the transcript and its folder cross.** The session's scratchpad (`<tmp>/claude-<uid>/…`),
+  the repositories it worked in and anything it wrote elsewhere stay put. Before the move,
+  commit and push what it left uncommitted, clone its repositories on the target, and copy the
+  scratch it needs. Then tell it where things are: a short file it is pointed at in its first
+  message works.
+- The push ends by printing how to stop the moved window over there, usually
+  `ssh M '~/.local/state/claude-session-mover/push/<dir>/csm stop <id8>'`.
+
 ## The move note
 
 **Every move appends one line to the copy** (never to the source, except where the two homes
